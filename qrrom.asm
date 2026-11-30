@@ -143,6 +143,15 @@ V_FND     EQU O_VARS+267
 V_FDBL    EQU O_VARS+268
 V_DB      EQU O_VARS+269
 V_DSCR    EQU O_VARS+270
+V_NPLEN   EQU O_VARS+271 ; dw (embedded-name prefix length incl. NUL; 0 = none)
+V_TLEN    EQU O_VARS+273 ; 4 bytes (stream total = V_FSIZE + V_NPLEN)
+V_PRE     EQU O_VARS+277 ; dw (prefix bytes present in the current sheet)
+V_DCNT    EQU O_VARS+279 ; dw (data bytes in the current sheet)
+V_DOFF    EQU O_VARS+281 ; 4 bytes (data offset of the current sheet)
+; The embedded name (bytes + NUL terminator, <= 256 bytes) is stored in the
+; O_DCW buffer: it is consumed by the sheet-1 fill, before build_codewords
+; (the first O_DCW user) runs inside draw_sheet.
+O_NBUF    EQU O_DCW
 BDOS      EQU 0xF37D            ; Disk BASIC BDOS vector (JP to trampoline)
 
 ; ================= cartridge header =================
@@ -191,6 +200,12 @@ statement:
         LD DE, name_qrtst9
         CALL cmp_name
         JP Z, do_qrtst9
+        LD DE, name_qrt10
+        CALL cmp_name
+        JP Z, do_qrt10
+        LD DE, name_qrt11
+        CALL cmp_name
+        JP Z, do_qrt11
         ENDIF
         SCF
         RET
@@ -208,8 +223,9 @@ do_qrcnv:
         JP throw_err
 .qc_str:
         CALL claim_ws
-        ; descriptor at 0xF698: [len][addr lo][addr hi] - copy name out now
-        LD HL, 0xF698
+        ; the result descriptor is reached through the pointer at DAC+2
+        ; (0xF7F8): [len][addr lo][addr hi] - copy the name out now
+        LD HL, (0xF7F8)
         LD A, (HL)
         CP 15
         JR C, .qc_lenok
@@ -229,8 +245,13 @@ do_qrcnv:
         CALL ws_ptr             ; HL = &FNAME
         POP DE                  ; DE = string addr
         EX DE, HL               ; HL = src, DE = dst
-        LD A, (0xF698)
+        PUSH HL                 ; reload the saved length into B
+        PUSH DE
+        LD DE, V_FNLEN
+        CALL rd8
         LD B, A
+        POP DE
+        POP HL
         OR A
         JR Z, .qc_copied
 .qc_copy:
@@ -241,6 +262,38 @@ do_qrcnv:
         DJNZ .qc_copy
 .qc_copied:
         CALL parse_fname        ; FNAME -> FCB (throws 5 on bad name)
+        ; embedded name: the argument string minus a leading drive spec
+        ; (one char + ':'), letter case exactly as given
+        LD DE, V_FNLEN
+        CALL rd8                ; A = name length
+        LD B, A                 ; B = length (helpers preserve B)
+        LD DE, V_FNAME
+        CALL ws_ptr             ; HL = &FNAME (src)
+        LD A, B
+        CP 2
+        JR C, .qc_nmset
+        PUSH HL
+        INC HL
+        LD A, (HL)              ; FNAME[1]
+        POP HL
+        CP ':'
+        JR NZ, .qc_nmset
+        INC HL
+        INC HL                  ; src = &FNAME + 2
+        LD A, B
+        SUB 2
+        LD B, A                 ; length -= 2
+.qc_nmset:
+        LD A, B                 ; A = stripped length, HL = src
+        OR A
+        JR Z, .qc_nmnone
+        CALL set_name           ; copy to O_NBUF, set V_NPLEN
+        JR .qc_nmdone
+.qc_nmnone:
+        LD HL, 0
+        LD DE, V_NPLEN
+        CALL wr16
+.qc_nmdone:
         ; open the file (BDOS 0x0F)
         LD DE, V_FCB
         CALL ws_ptr
@@ -486,15 +539,35 @@ pf_upper:                       ; A = char -> uppercase if a-z
         AND 0xDF
         RET
 
-; sheet_count: V_TOTSH = 1 if FSIZE <= 271 else ceil(FSIZE / 266)
+; sheet_count: V_TOTSH = 1 if TLEN <= 271 else ceil(TLEN / 266).
+; TLEN (stream length) = FSIZE (data length) + NPLEN (name prefix length).
 sheet_count:
-        ; if FSIZE > 271 -> multi
+        ; V_TLEN = V_FSIZE + V_NPLEN (32-bit)
+        LD DE, V_FSIZE
+        CALL rd16
+        PUSH HL
+        LD DE, V_NPLEN
+        CALL rd16
+        POP DE
+        ADD HL, DE
+        PUSH AF                 ; save carry (helpers clobber flags)
+        LD DE, V_TLEN
+        CALL wr16
         LD DE, V_FSIZE + 2
+        CALL rd16
+        POP AF
+        JR NC, .sc_tlhi
+        INC HL
+.sc_tlhi:
+        LD DE, V_TLEN + 2
+        CALL wr16
+        ; if TLEN > 271 -> multi
+        LD DE, V_TLEN + 2
         CALL rd16
         LD A, H
         OR L
         JR NZ, .sc_multi        ; size >= 65536 -> multi
-        LD DE, V_FSIZE
+        LD DE, V_TLEN
         CALL rd16
         LD DE, 272
         OR A
@@ -502,11 +575,11 @@ sheet_count:
         JP C, .sc_one           ; size < 272 -> single
 .sc_multi:
         ; nsheets = ceil(size / 266): repeated subtraction on a copy in V_DQ/V_DEC area
-        LD DE, V_FSIZE
+        LD DE, V_TLEN
         CALL rd16
         LD DE, V_DQ
         CALL wr16
-        LD DE, V_FSIZE + 2
+        LD DE, V_TLEN + 2
         CALL rd16
         LD DE, V_DQ + 2
         CALL wr16
@@ -570,6 +643,156 @@ sheet_count:
         CALL wr16
         RET
 
+; sheet_xlat: translate the current sheet's stream range into prefix/data
+; parts. Inputs: V_CNT (stream bytes in this sheet), V_FOFF (stream offset),
+; V_NPLEN. Outputs: V_PRE (prefix bytes in this sheet), V_DCNT (data bytes
+; in this sheet), V_DOFF (data offset, 32-bit).
+; The prefix is at most 256 bytes (name <= 255 + NUL) and a sheet holds 266
+; stream bytes, so prefix bytes can only occur in the first sheet (FOFF=0).
+sheet_xlat:
+        ; defaults: PRE = 0, DCNT = CNT, DOFF = FOFF
+        LD HL, 0
+        LD DE, V_PRE
+        CALL wr16
+        LD DE, V_CNT
+        CALL rd16
+        LD DE, V_DCNT
+        CALL wr16
+        LD DE, V_FOFF
+        CALL rd16
+        LD DE, V_DOFF
+        CALL wr16
+        LD DE, V_FOFF + 2
+        CALL rd16
+        LD DE, V_DOFF + 2
+        CALL wr16
+        ; no name -> defaults are final
+        LD DE, V_NPLEN
+        CALL rd16
+        LD A, H
+        OR L
+        RET Z
+        ; FOFF != 0 -> only DOFF changes: DOFF = FOFF - NPLEN
+        LD DE, V_FOFF
+        CALL rd16
+        LD A, H
+        OR L
+        JR NZ, .sx_sub
+        LD DE, V_FOFF + 2
+        CALL rd16
+        LD A, H
+        OR L
+        JR NZ, .sx_sub
+        ; FOFF == 0: PRE = min(NPLEN, CNT), DCNT = CNT - PRE, DOFF = 0
+        LD DE, V_NPLEN
+        CALL rd16
+        PUSH HL                 ; NPLEN
+        LD DE, V_CNT
+        CALL rd16               ; HL = CNT
+        POP DE                  ; DE = NPLEN
+        OR A
+        SBC HL, DE              ; CNT - NPLEN
+        JR NC, .sx_pre          ; CNT >= NPLEN -> PRE = NPLEN (in DE)
+        LD DE, V_CNT
+        CALL rd16
+        PUSH HL
+        POP DE                  ; DE = CNT (PRE = CNT)
+.sx_pre:
+        PUSH DE
+        POP HL                  ; HL = PRE
+        LD DE, V_PRE
+        CALL wr16
+        LD DE, V_PRE
+        CALL rd16
+        PUSH HL
+        LD DE, V_CNT
+        CALL rd16
+        POP DE
+        OR A
+        SBC HL, DE              ; DCNT = CNT - PRE
+        LD DE, V_DCNT
+        CALL wr16
+        LD HL, 0
+        LD DE, V_DOFF
+        CALL wr16
+        LD HL, 0                ; wr16 clobbers HL: reload for the high word
+        LD DE, V_DOFF + 2
+        CALL wr16
+        RET
+.sx_sub:
+        LD DE, V_FOFF
+        CALL rd16
+        PUSH HL
+        LD DE, V_NPLEN
+        CALL rd16               ; HL = NPLEN
+        POP DE                  ; DE = FOFF low
+        EX DE, HL               ; HL = FOFF low, DE = NPLEN
+        OR A
+        SBC HL, DE              ; HL = DOFF low
+        PUSH AF                 ; save borrow (helpers clobber flags)
+        LD DE, V_DOFF
+        CALL wr16
+        LD DE, V_FOFF + 2
+        CALL rd16
+        POP AF
+        JR NC, .sx_nohi
+        DEC HL
+.sx_nohi:
+        LD DE, V_DOFF + 2
+        CALL wr16
+        RET
+
+; fill_prefix: copy the V_PRE prefix bytes (the embedded name + NUL, stored
+; at O_NBUF) into PAYLOAD right after the multi-sheet header.
+fill_prefix:
+        LD DE, V_PRE
+        CALL rd16
+        LD A, H
+        OR L
+        RET Z
+        PUSH HL                 ; save count
+        LD DE, O_NBUF
+        CALL ws_ptr             ; HL = name buffer (src)
+        POP BC                  ; BC = count
+        PUSH HL                 ; save src
+        PUSH BC                 ; save count
+        LD DE, O_PAYLOAD
+        CALL ws_ptr
+        PUSH HL
+        LD DE, V_HDR
+        CALL rd8
+        POP HL
+        LD E, A
+        LD D, 0
+        ADD HL, DE              ; HL = &PAYLOAD + HDR (dst)
+        EX DE, HL               ; DE = dst
+        POP BC                  ; BC = count
+        POP HL                  ; HL = src
+        LDIR
+        RET
+
+; set_name: HL = source address, A = length (1..255). Copies the name into
+; O_NBUF, appends a NUL byte and sets V_NPLEN = length + 1.
+set_name:
+        PUSH HL                 ; save src (wr16 clobbers HL)
+        LD L, A
+        LD H, 0
+        INC HL                  ; HL = len + 1
+        LD DE, V_NPLEN
+        CALL wr16
+        POP HL                  ; HL = src
+        PUSH HL
+        LD DE, O_NBUF
+        CALL ws_ptr             ; HL = &NBUF
+        EX DE, HL               ; DE = dst
+        POP HL                  ; HL = src
+        LD C, A
+        LD B, 0                 ; BC = len
+        LDIR                    ; copy name; DE = &NBUF + len
+        XOR A
+        LD (DE), A              ; NUL terminator
+        RET
+
 ; file_fill_sheet: read current sheet's bytes into PAYLOAD (+header if multi),
 ; set V_PLEN. Uses V_FOFF, V_FSIZE, V_SHEET, V_TOTSH.
 file_fill_sheet:
@@ -585,8 +808,8 @@ file_fill_sheet:
         XOR A
         LD DE, V_HDR
         CALL wr8                ; HDR = 0
-        ; count = FSIZE (<= 271)
-        LD DE, V_FSIZE
+        ; count = TLEN (<= 271)
+        LD DE, V_TLEN
         CALL rd16
         LD DE, V_CNT
         CALL wr16
@@ -595,8 +818,8 @@ file_fill_sheet:
         LD A, 5
         LD DE, V_HDR
         CALL wr8
-        ; if FSIZE high word != FOFF high word, remaining > 65535 -> full sheet
-        LD DE, V_FSIZE + 2
+        ; if TLEN high word != FOFF high word, remaining > 65535 -> full sheet
+        LD DE, V_TLEN + 2
         CALL rd16
         PUSH HL
         LD DE, V_FOFF + 2
@@ -605,12 +828,12 @@ file_fill_sheet:
         OR A
         SBC HL, DE
         JR NZ, .ff_full
-        ; remaining = FSIZE - FOFF (low words) -> if > 266 count=266 else remaining
+        ; remaining = TLEN - FOFF (low words) -> if > 266 count=266 else remaining
         LD DE, V_FOFF
         CALL rd16
         PUSH HL                 ; push FOFF
-        LD DE, V_FSIZE
-        CALL rd16               ; HL = FSIZE
+        LD DE, V_TLEN
+        CALL rd16               ; HL = TLEN
         POP DE                  ; DE = FOFF
         OR A
         SBC HL, DE              ; HL = remaining
@@ -621,7 +844,7 @@ file_fill_sheet:
         LD DE, V_FOFF
         CALL rd16
         PUSH HL
-        LD DE, V_FSIZE
+        LD DE, V_TLEN
         CALL rd16
         POP DE
         OR A
@@ -657,7 +880,9 @@ file_fill_sheet:
         INC HL
         LD (HL), E
 .ff_read:
-        ; set DMA = &PAYLOAD + HDR
+        CALL sheet_xlat         ; -> V_PRE / V_DCNT / V_DOFF for this sheet
+        CALL fill_prefix        ; write prefix bytes after the header
+        ; set DMA = &PAYLOAD + HDR + PRE
         LD DE, O_PAYLOAD
         CALL ws_ptr
         LD DE, V_HDR
@@ -667,16 +892,21 @@ file_fill_sheet:
         LD E, A
         LD D, 0
         ADD HL, DE
+        PUSH HL
+        LD DE, V_PRE
+        CALL rd16
+        POP DE
+        ADD HL, DE
         EX DE, HL               ; DE = DMA addr
         LD C, 0x1A
         CALL BDOS
-        ; random record = FOFF (FCB+33, 4 bytes)
+        ; random record = DOFF (FCB+33, 4 bytes)
         LD DE, V_FCB
         CALL ws_ptr
         LD DE, 33
         ADD HL, DE
         PUSH HL
-        LD DE, V_FOFF
+        LD DE, V_DOFF
         CALL rd16
         POP DE
         EX DE, HL
@@ -685,15 +915,15 @@ file_fill_sheet:
         LD (HL), D
         INC HL
         PUSH HL
-        LD DE, V_FOFF + 2
+        LD DE, V_DOFF + 2
         CALL rd16
         POP DE
         EX DE, HL
         LD (HL), E
         INC HL
         LD (HL), D
-        ; random block read: HL = CNT records of 1 byte
-        LD DE, V_CNT
+        ; random block read: HL = DCNT records of 1 byte
+        LD DE, V_DCNT
         CALL rd16
         LD A, H
         OR L
@@ -801,8 +1031,17 @@ do_qrlist:
         RET
 
 ; arg_parse: parse QRLIST arguments from text at HL.
-; Sets V_LSTART (def 0), V_LEND (def 65529), V_LMODE (def 'B').
-; Returns HL at the statement terminator. Throws E=2 on malformed input.
+; Every argument is an expression evaluated with FRMEVL (variables,
+; operators and functions are all allowed):
+;   1: start line (numeric; default 0)
+;   2: end line   (numeric; default 65529)
+;   3: mode       (string "B"/"A"; default "B"; "" keeps the default)
+;   4: filename   (string; embedded in the QR payload as name + NUL.
+;                  Omitted or "" means no embedded name)
+; Any item may be omitted (bare comma, or ')' ends the list early).
+; Sets V_LSTART, V_LEND, V_LMODE, V_NPLEN (+ name bytes at O_NBUF).
+; Returns HL just past ')'. Throws E=2 syntax, E=5 bad mode,
+; E=13 type mismatch (string where a number belongs or vice versa).
 arg_parse:
         PUSH HL
         LD HL, 0
@@ -814,97 +1053,105 @@ arg_parse:
         LD A, 'B'
         LD DE, V_LMODE
         CALL wr8
+        LD HL, 0
+        LD DE, V_NPLEN
+        CALL wr16
         POP HL
         LD A, (HL)
         CP '('
         RET NZ                  ; no arguments
         INC HL
-        ; ---- item 0: start line (number or omitted)
-        CALL qp_skipsp
-        LD A, (HL)
+        ; ---- item 1: start line (numeric expression or omitted)
+        CALL qp_peek
         CP ')'
         JP Z, .qp_close
         CP ','
-        JR Z, .qp_i0omit
-        CALL qp_number          ; -> BC = value
+        JR NZ, .qp_i1eval
+        INC HL                  ; consume ','
+        JR .qp_i2
+.qp_i1eval:
+        CALL eval_num           ; -> BC = value, HL at the delimiter
         PUSH HL
         LD H, B
         LD L, C
         LD DE, V_LSTART
         CALL wr16
         POP HL
-        CALL qp_skipsp
-        LD A, (HL)
+        CALL qp_delim           ; Z: ')' consumed (done); NZ: ',' consumed
+        RET Z
+        ; ---- item 2: end line (numeric expression or omitted)
+.qp_i2:
+        CALL qp_peek
         CP ')'
         JP Z, .qp_close
         CP ','
-        JR NZ, .qp_syntax
-        INC HL
-        JR .qp_i1
-.qp_i0omit:
-        INC HL
-        ; ---- item 1: end line
-.qp_i1:
-        CALL qp_skipsp
-        LD A, (HL)
-        CP ')'
-        JP Z, .qp_close
-        CP ','
-        JR Z, .qp_i1omit
-        CALL qp_number
+        JR NZ, .qp_i2eval
+        INC HL                  ; consume ','
+        JR .qp_i3
+.qp_i2eval:
+        CALL eval_num
         PUSH HL
         LD H, B
         LD L, C
         LD DE, V_LEND
         CALL wr16
         POP HL
-        CALL qp_skipsp
-        LD A, (HL)
+        CALL qp_delim
+        RET Z
+        ; ---- item 3: mode (string expression or omitted)
+.qp_i3:
+        CALL qp_peek
         CP ')'
         JP Z, .qp_close
         CP ','
-        JR NZ, .qp_syntax
-        INC HL
-        JR .qp_i2
-.qp_i1omit:
-        INC HL
-        ; ---- item 2: mode string
-.qp_i2:
-        CALL qp_skipsp
-        LD A, (HL)
-        CP ')'
-        JP Z, .qp_close
-        CP '"'
-        JR NZ, .qp_syntax
-        INC HL
-        LD A, (HL)              ; first char of the string
+        JR NZ, .qp_i3eval
+        INC HL                  ; consume ','
+        JR .qp_i4
+.qp_i3eval:
+        CALL eval_str           ; -> V_TMPC = length, V_GP = address
+        PUSH HL                 ; save text pointer (helpers clobber HL)
+        LD DE, V_TMPC
+        CALL rd8
         OR A
-        JR Z, .qp_syntax        ; unterminated
-        CP '"'
-        JR Z, .qp_i2str         ; empty string: keep default
+        JR Z, .qp_i3done        ; empty string: keep the default mode
+        LD DE, V_GP
+        CALL rd16               ; HL = string address
+        LD A, (HL)              ; first character decides
         CALL pf_upper
         CP 'B'
-        JR Z, .qp_i2set
+        JR Z, .qp_i3set
         CP 'A'
         JR NZ, .qp_badmode
-.qp_i2set:
-        PUSH HL                 ; text ptr (wr8 clobbers HL)
+.qp_i3set:
         LD DE, V_LMODE
         CALL wr8
+.qp_i3done:
         POP HL
-.qp_i2str:
-        ; skip to closing quote
-        LD A, (HL)
-        OR A
-        JR Z, .qp_syntax
-        INC HL
-        CP '"'
-        JR NZ, .qp_i2str
-        CALL qp_skipsp
-        LD A, (HL)
+        CALL qp_delim
+        RET Z
+        ; ---- item 4: filename (string expression or omitted)
+.qp_i4:
+        CALL qp_peek
         CP ')'
         JP Z, .qp_close
-        JR .qp_syntax
+        CP ','
+        JR Z, .qp_syntax        ; a 5th item would follow
+        CALL eval_str           ; -> V_TMPC = length, V_GP = address
+        PUSH HL                 ; save text pointer
+        LD DE, V_TMPC
+        CALL rd8
+        OR A
+        JR Z, .qp_i4done        ; empty string: no embedded name
+        PUSH AF                 ; save length (rd16 clobbers A)
+        LD DE, V_GP
+        CALL rd16               ; HL = string address
+        POP AF                  ; A = length
+        CALL set_name           ; copy name to O_NBUF, set V_NPLEN
+.qp_i4done:
+        POP HL
+        CALL qp_delim
+        RET Z                   ; ')' consumed: done
+        JP .qp_syntax           ; ',' after item 4: too many arguments
 .qp_close:
         INC HL                  ; consume ')'
         RET
@@ -915,6 +1162,34 @@ arg_parse:
         LD E, 5                 ; Illegal function call
         JP throw_err
 
+; qp_peek: skip spaces; A = current char, HL points at it.
+qp_peek:
+        CALL qp_skipsp
+        LD A, (HL)
+        RET
+
+; qp_delim: after an item, HL is at (or before) the delimiter.
+; ')' -> consume it, return Z (list finished).
+; ',' -> consume it, return NZ (more items follow).
+; Anything else -> Syntax error.
+qp_delim:
+        CALL qp_skipsp
+        LD A, (HL)
+        CP ')'
+        JR Z, .qd_done
+        CP ','
+        JR Z, .qd_next
+        LD E, 2
+        JP throw_err
+.qd_next:
+        INC HL
+        OR A                    ; A = ',' <> 0 -> NZ
+        RET
+.qd_done:
+        INC HL
+        CP A                    ; Z
+        RET
+
 qp_skipsp:
         LD A, (HL)
         CP ' '
@@ -922,59 +1197,70 @@ qp_skipsp:
         INC HL
         JR qp_skipsp
 
-; qp_number: parse a numeric constant at HL -> BC = value, HL advanced.
-; Handles MSX-BASIC tokenized constant forms: digit tokens 0x11-0x1A,
-; 0x0F + 1 byte, 0x1C + 2 bytes LE, and plain ASCII digits. E=2 if none.
-qp_number:
-        LD A, (HL)
-        CP 0x0F
-        JR Z, .qn_b1
-        CP 0x1C
-        JR Z, .qn_b2
-        CP 0x0E
-        JR Z, .qn_b2            ; line-number token: same 2-byte LE form
-        CP 0x1D
-        JR Z, .qn_single
-        CP 0x1F
-        JR Z, .qn_double
-        CP 0x11
-        JP C, .qn_ascii
-        CP 0x1B
-        JP NC, .qn_ascii
-        SUB 0x11                ; single digit token
-        LD C, A
-        LD B, 0
+; eval_str: evaluate a string expression at HL with FRMEVL.
+; -> V_TMPC = string length, V_GP = string address; HL at the delimiter.
+; Throws E=13 if the result is not a string.
+; The result descriptor is reached through the pointer at DAC+2 (0xF7F8):
+; for a simple variable it points at the variable's own descriptor in the
+; variable table, for computed results at a temp descriptor. (Reading a
+; fixed descriptor address instead returns a stale descriptor left by an
+; unrelated string operation - verified with dac_probe5.py.)
+; The values are copied out immediately (the next FRMEVL may reuse them).
+eval_str:
+        LD IY, (EXPTBL - 1)
+        LD IX, FRMEVL
+        CALL CALSLT
+        LD A, (VALTYP)
+        CP 3
+        JR NZ, .es_type
+        PUSH HL                 ; save text pointer (helpers clobber HL)
+        LD HL, (0xF7F8)         ; HL = descriptor address
+        LD A, (HL)              ; length
         INC HL
+        LD E, (HL)
+        INC HL
+        LD D, (HL)              ; DE = string address
+        PUSH DE                 ; save string address (wr8 clobbers DE)
+        LD DE, V_TMPC
+        CALL wr8                ; save length
+        POP HL                  ; HL = string address
+        LD DE, V_GP
+        CALL wr16               ; save address
+        POP HL                  ; restore text pointer
         RET
-.qn_b1:
-        INC HL
-        LD C, (HL)
-        LD B, 0
-        INC HL
-        RET
-.qn_b2:
-        INC HL
-        LD C, (HL)
-        INC HL
-        LD B, (HL)
-        INC HL
-        RET
-.qn_single:
-        LD A, 5                 ; token + 4 payload bytes
-        JR .qn_f
-.qn_double:
-        LD A, 9                 ; token + 8 payload bytes
-.qn_f:
-        PUSH IX
-        PUSH HL
-        POP IX                  ; IX = token address
-        LD DE, V_TMPR
-        CALL wr8                ; save total size
-        LD A, (IX+1)            ; exponent byte
+.es_type:
+        LD E, 13                ; Type mismatch
+        JP throw_err
+
+; eval_num: evaluate a numeric expression at HL with FRMEVL.
+; -> BC = value; HL at the delimiter. Integer results are taken raw
+; (DAC+2, unsigned 16-bit). Float results are truncated to their integer
+; part with the same clamping as the old token parser: < 1 -> 0,
+; >= 100000 -> 0xFFFF. Negative floats give 0 (their exponent byte has
+; bit 7 set; layout verified with dac_probe.py). Integer results keep
+; their raw two's-complement bits (e.g. -5 -> 0xFFFB). Throws E=13 if
+; the result is a string.
+eval_num:
+        LD IY, (EXPTBL - 1)
+        LD IX, FRMEVL
+        CALL CALSLT
+        LD A, (VALTYP)
+        CP 3
+        JR Z, .en_type
+        CP 2
+        JR Z, .en_int
+        ; float: DAC holds [exponent][BCD digits...] at 0xF7F6, the same
+        ; layout as a tokenized constant payload
+        PUSH HL                 ; save text pointer
+        LD IX, 0xF7F5           ; (IX+1) = exponent, BCD from IX+2
+        LD A, (IX+1)            ; exponent byte (bit 7 = sign, verified
+                                ; against the real ROM with dac_probe.py)
+        BIT 7, A
+        JR NZ, .en_fzero        ; negative -> 0
         SUB 0x41                ; e
-        JR C, .qn_fzero         ; e < 0 -> value < 1 -> 0
+        JR C, .en_fzero         ; e < 0 -> value < 1 -> 0
         CP 5
-        JR NC, .qn_fclamp       ; e >= 5 -> value >= 100000 -> clamp
+        JR NC, .en_fclamp       ; e >= 5 -> value >= 100000 -> clamp
         INC A
         LD E, A                 ; E = integer digit count (1..5)
         LD BC, 0
@@ -983,27 +1269,27 @@ qp_number:
         POP HL
         INC HL
         INC HL                  ; HL = first BCD byte
-.qn_floop:
+.en_floop:
         LD A, E
         OR A
-        JR Z, .qn_fdone
+        JR Z, .en_fdone
         DEC E
         LD A, D
         OR A
-        JR NZ, .qn_flow
+        JR NZ, .en_flow
         LD A, (HL)              ; high nibble
         SRL A
         SRL A
         SRL A
         SRL A
         LD D, 1
-        JR .qn_facc
-.qn_flow:
+        JR .en_facc
+.en_flow:
         LD A, (HL)              ; low nibble
         AND 0x0F
         INC HL
         LD D, 0
-.qn_facc:
+.en_facc:
         PUSH HL
         PUSH DE
         LD H, B
@@ -1021,56 +1307,20 @@ qp_number:
         LD C, L
         POP DE
         POP HL
-        JR .qn_floop
-.qn_fzero:
+        JR .en_floop
+.en_fzero:
         LD BC, 0
-        JR .qn_fdone
-.qn_fclamp:
+        JR .en_fdone
+.en_fclamp:
         LD BC, 0xFFFF
-.qn_fdone:
-        LD DE, V_TMPR
-        CALL rd8                ; A = total size
-        PUSH IX
-        POP HL
-        LD E, A
-        LD D, 0
-        ADD HL, DE              ; HL = token + size
-        POP IX
+.en_fdone:
+        POP HL                  ; restore text pointer
         RET
-.qn_ascii:
-        LD BC, 0
-        LD A, (HL)
-        SUB '0'
-        JR C, .qp_syntax2
-        CP 10
-        JR NC, .qp_syntax2
-.qp_nloop:
-        LD A, (HL)
-        SUB '0'
-        JR C, .qp_ndone
-        CP 10
-        JR NC, .qp_ndone
-        PUSH HL
-        LD H, B
-        LD L, C
-        ADD HL, HL
-        LD E, L
-        LD D, H
-        ADD HL, HL
-        ADD HL, HL
-        ADD HL, DE              ; HL = value*10
-        LD E, A
-        LD D, 0
-        ADD HL, DE
-        LD B, H
-        LD C, L
-        POP HL
-        INC HL
-        JR .qp_nloop
-.qp_ndone:
+.en_int:
+        LD BC, (0xF7F8)         ; DAC+2
         RET
-.qp_syntax2:
-        LD E, 2
+.en_type:
+        LD E, 13                ; Type mismatch
         JP throw_err
 
 ; qrlist_span: binary mode - compute V_SRC and V_FSIZE (32-bit) for the
@@ -1198,7 +1448,7 @@ sheet_params:
         XOR A
         LD DE, V_HDR
         CALL wr8                ; HDR = 0 (single sheet)
-        LD DE, V_FSIZE
+        LD DE, V_TLEN
         CALL rd16
         LD DE, V_CNT
         CALL wr16
@@ -1207,7 +1457,7 @@ sheet_params:
         LD A, 5
         LD DE, V_HDR
         CALL wr8
-        LD DE, V_FSIZE + 2
+        LD DE, V_TLEN + 2
         CALL rd16
         PUSH HL
         LD DE, V_FOFF + 2
@@ -1219,7 +1469,7 @@ sheet_params:
         LD DE, V_FOFF
         CALL rd16
         PUSH HL
-        LD DE, V_FSIZE
+        LD DE, V_TLEN
         CALL rd16
         POP DE
         OR A
@@ -1231,7 +1481,7 @@ sheet_params:
         LD DE, V_FOFF
         CALL rd16
         PUSH HL
-        LD DE, V_FSIZE
+        LD DE, V_TLEN
         CALL rd16
         POP DE
         OR A
@@ -1270,9 +1520,10 @@ sheet_params:
 
 mem_fill_sheet:
         CALL sheet_params
-        ; fetch: LDIR from (V_SRC + FOFF) to &PAYLOAD+HDR, count CNT
-
-        LD DE, V_CNT
+        CALL sheet_xlat         ; -> V_PRE / V_DCNT / V_DOFF for this sheet
+        CALL fill_prefix        ; write prefix bytes after the header
+        ; fetch: LDIR from (V_SRC + DOFF) to &PAYLOAD+HDR+PRE, count DCNT
+        LD DE, V_DCNT
         CALL rd16
         LD B, H
         LD C, L                 ; BC = count
@@ -1282,7 +1533,7 @@ mem_fill_sheet:
         LD DE, V_SRC
         CALL rd16
         PUSH HL                 ; src base
-        LD DE, V_FOFF
+        LD DE, V_DOFF
         CALL rd16               ; HL = offset (low word)
         POP DE                  ; DE = src base
         ADD HL, DE              ; HL = src
@@ -1295,7 +1546,12 @@ mem_fill_sheet:
         POP HL
         LD E, A
         LD D, 0
-        ADD HL, DE              ; HL = &PAYLOAD + HDR (dst)
+        ADD HL, DE              ; HL = &PAYLOAD + HDR
+        PUSH HL
+        LD DE, V_PRE
+        CALL rd16               ; HL = PRE
+        POP DE
+        ADD HL, DE              ; HL = &PAYLOAD + HDR + PRE (dst)
         EX DE, HL               ; DE = dst
         POP HL                  ; HL = src
         LDIR
@@ -1324,6 +1580,8 @@ sheet_plen:
 ; V_FOFF bytes and storing V_CNT bytes into PAYLOAD (+header via sheet_params)
 txt_fill_sheet:
         CALL sheet_params
+        CALL sheet_xlat         ; -> V_PRE / V_DCNT / V_DOFF for this sheet
+        CALL fill_prefix        ; write prefix bytes after the header
         LD DE, O_PAYLOAD
         CALL ws_ptr
         LD DE, V_HDR
@@ -1333,20 +1591,25 @@ txt_fill_sheet:
         LD E, A
         LD D, 0
         ADD HL, DE
+        PUSH HL
+        LD DE, V_PRE
+        CALL rd16               ; HL = PRE
+        POP DE
+        ADD HL, DE
         LD DE, V_DST
-        CALL wr16               ; DST = &PAYLOAD + HDR
-        LD DE, V_FOFF
+        CALL wr16               ; DST = &PAYLOAD + HDR + PRE
+        LD DE, V_DOFF
         CALL rd16
         LD DE, V_DSKIP
         CALL wr16
-        LD DE, V_FOFF + 2
+        LD DE, V_DOFF + 2
         CALL rd16
         LD DE, V_DSKIP + 2
-        CALL wr16               ; DSKIP = FOFF (32-bit)
-        LD DE, V_CNT
+        CALL wr16               ; DSKIP = DOFF (32-bit)
+        LD DE, V_DCNT
         CALL rd16
         LD DE, V_DWANT
-        CALL wr16               ; DWANT = CNT
+        CALL wr16               ; DWANT = DCNT
         CALL detok_pass
         JP sheet_plen
 
@@ -2364,6 +2627,8 @@ name_qrtst8:    DB "QRT8", 0
 name_qrtst5:    DB "QRT5", 0
 name_qrtst6:    DB "QRT6", 0
 name_qrtst9:    DB "QRT9", 0
+name_qrt10:     DB "QRT10", 0
+name_qrt11:     DB "QRT11", 0
         ENDIF
 
 ; ================= workspace =================
@@ -5458,4 +5723,98 @@ do_qrtst9:
         CALL rd8
         LD E, A
         JP throw_err
+
+; do_qrt10: FRMEVL diagnostic for a BARE item expression (the arg_parse
+; situation): consume '(' ourselves, evaluate one item, capture registers
+; plus copies of DAC (0xF7F6, 8 bytes -> WS+230) and of the descriptor
+; candidate at 0xF698 (3 bytes -> WS+240); freeze.
+do_qrt10:
+        INC HL                  ; consume '('
+        LD IY, (EXPTBL - 1)
+        LD IX, FRMEVL
+        CALL CALSLT
+        PUSH BC
+        PUSH DE
+        PUSH HL
+        CALL claim_ws
+        POP HL
+        LD DE, O_VARS + 206
+        CALL wr16               ; +206 = HL (text ptr)
+        POP DE
+        LD HL, 0
+        EX DE, HL
+        LD DE, O_VARS + 208
+        CALL wr16               ; +208 = DE
+        POP HL
+        LD DE, O_VARS + 210
+        CALL wr16               ; +210 = BC
+        LD A, (VALTYP)
+        LD DE, O_VARS + 202
+        CALL wr8                ; +202 = VALTYP
+        LD DE, O_VARS + 230
+        CALL ws_ptr             ; HL = dest (ws_ptr clobbers HL)
+        EX DE, HL               ; DE = dest
+        LD HL, 0xF7F6           ; src
+        LD BC, 8
+        LDIR                    ; WS+230..237 = DAC copy
+        LD DE, O_VARS + 240
+        CALL ws_ptr
+        EX DE, HL
+        LD HL, 0xF698           ; src
+        LD BC, 3
+        LDIR                    ; WS+240..242 = [0xF698] copy
+        LD A, 0x7C
+        LD DE, V_STAGE
+        CALL wr8
+.t10freeze:
+        JR .t10freeze
+
+; do_qrt11: like QRT10 but evaluates TWO bare string items separated by a
+; comma (the arg_parse items 3+4 situation). Stores VALTYP1 -> +202,
+; VALTYP2 -> +203, descriptor copies -> +240..242 and +243..245, the
+; delimiter char after item 1 -> +211, HL after item 2 -> +206; freeze.
+do_qrt11:
+        INC HL                  ; consume '('
+        LD IY, (EXPTBL - 1)
+        LD IX, FRMEVL
+        CALL CALSLT             ; evaluate item 1
+        PUSH HL                 ; save text pointer
+        CALL claim_ws
+        LD A, (VALTYP)
+        LD DE, O_VARS + 202
+        CALL wr8
+        LD DE, O_VARS + 240
+        CALL ws_ptr
+        EX DE, HL
+        LD HL, 0xF698
+        LD BC, 3
+        LDIR                    ; descriptor copy 1 -> +240
+        POP HL                  ; text pointer (at delimiter)
+        LD A, (HL)
+        PUSH HL
+        LD DE, O_VARS + 211
+        CALL wr8                ; delimiter char after item 1
+        POP HL
+        INC HL                  ; consume ','
+        LD IY, (EXPTBL - 1)
+        LD IX, FRMEVL
+        CALL CALSLT             ; evaluate item 2
+        PUSH HL
+        LD A, (VALTYP)
+        LD DE, O_VARS + 203
+        CALL wr8
+        LD DE, O_VARS + 243
+        CALL ws_ptr
+        EX DE, HL
+        LD HL, 0xF698
+        LD BC, 3
+        LDIR                    ; descriptor copy 2 -> +243
+        POP HL
+        LD DE, O_VARS + 206
+        CALL wr16               ; HL after item 2
+        LD A, 0x7D
+        LD DE, V_STAGE
+        CALL wr8
+.t11freeze:
+        JR .t11freeze
         ENDIF
