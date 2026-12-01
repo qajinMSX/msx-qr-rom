@@ -1,4 +1,4 @@
-; QR ROM - MSX extended BASIC statements (CALL QRCNV / CALL QRLIST)
+; QR ROM - MSX extended BASIC statements (CALL QRCNV / CALL QRLIST / CALL QRBSAVE)
 ; Cartridge ROM at 4000h-7FFFh (16KB)
 ; QR spec: versions 1-10, EC level L, byte mode, mask 0 (same as QRFILE.BAS)
         OUTPUT "qrrom.rom"
@@ -29,7 +29,7 @@ CALSLT  EQU 0x001C
 FRMEVL  EQU 0x4C64
 ERRADR  EQU 0x406F            ; BASIC error handler (E = code); 0x475A is the FCERR stub
 
-WS_SIZE EQU 2304
+WS_SIZE EQU 2560
 ; workspace buffer offsets
 O_PAYLOAD EQU 0          ; 271 bytes
 O_DCW     EQU 271        ; 274
@@ -123,8 +123,8 @@ V_FNAME   EQU O_VARS+196 ; 16 bytes
 V_FNLEN   EQU O_VARS+212
 V_FSIZE   EQU O_VARS+213 ; 4 bytes (file size / total length)
 V_FOFF    EQU O_VARS+217 ; 4 bytes (current offset)
-V_CNT     EQU O_VARS+221 ; dw (current sheet byte count)
-V_HDR     EQU O_VARS+223
+V_CNT     EQU O_VARS+221 ; dw (data bytes in the current sheet)
+; (offset +223 is unused: V_HDR is a word, defined at +277 below)
 V_LSTART  EQU O_VARS+224 ; dw
 V_LEND    EQU O_VARS+226 ; dw
 V_LMODE   EQU O_VARS+228
@@ -143,15 +143,16 @@ V_FND     EQU O_VARS+267
 V_FDBL    EQU O_VARS+268
 V_DB      EQU O_VARS+269
 V_DSCR    EQU O_VARS+270
-V_NPLEN   EQU O_VARS+271 ; dw (embedded-name prefix length incl. NUL; 0 = none)
-V_TLEN    EQU O_VARS+273 ; 4 bytes (stream total = V_FSIZE + V_NPLEN)
-V_PRE     EQU O_VARS+277 ; dw (prefix bytes present in the current sheet)
-V_DCNT    EQU O_VARS+279 ; dw (data bytes in the current sheet)
-V_DOFF    EQU O_VARS+281 ; 4 bytes (data offset of the current sheet)
-; The embedded name (bytes + NUL terminator, <= 256 bytes) is stored in the
-; O_DCW buffer: it is consumed by the sheet-1 fill, before build_codewords
-; (the first O_DCW user) runs inside draw_sheet.
-O_NBUF    EQU O_DCW
+V_NPLEN   EQU O_VARS+271 ; dw (filename length, NOT incl. any terminator; 0 = no name)
+V_CAP     EQU O_VARS+273 ; dw (per-sheet data capacity = 271 - (4 + V_NPLEN))
+V_ID      EQU O_VARS+275 ; db (payload identifier: 'F' QRCNV, 'L' QRLIST binary,
+                         ;     'A' QRLIST ASCII, 'B' QRBSAVE)
+V_HDR     EQU O_VARS+277 ; dw (sheet header size = 4 + V_NPLEN)
+; The filename (<= 255 bytes, no terminator) is stored in its own buffer at
+; the end of the workspace: every sheet's header copies it, and it must
+; survive draw_sheet (build_codewords overwrites O_DCW), so it cannot live
+; in O_DCW like the previous name-prefix design did.
+O_NBUF    EQU 2304       ; 256 bytes (offsets 2304..2559 of WS_SIZE 2560)
 BDOS      EQU 0xF37D            ; Disk BASIC BDOS vector (JP to trampoline)
 
 ; ================= cartridge header =================
@@ -172,6 +173,9 @@ statement:
         LD DE, name_qrlist
         CALL cmp_name
         JP Z, do_qrlist
+        LD DE, name_qrbsave
+        CALL cmp_name
+        JP Z, do_qrbsave
         IFDEF DEV
         LD DE, name_qrtst
         CALL cmp_name
@@ -326,6 +330,9 @@ do_qrcnv:
         INC HL
         LD (HL), 0
         ; ---- sheet flow
+        LD A, 'F'
+        LD DE, V_ID
+        CALL wr8                ; identifier 'F' (QRCNV)
         CALL sheet_count        ; -> V_TOTSH (dw), uses V_FSIZE
         CALL screen_save
         CALL screen_qr
@@ -344,7 +351,7 @@ do_qrcnv:
 .qc_sheet:
         CALL file_fill_sheet    ; reads current sheet into PAYLOAD, sets V_PLEN
         CALL draw_sheet
-        ; advance: SHEET++, FOFF += 266 (multi) - done inside next check
+        ; advance: SHEET++, FOFF += V_CAP - done inside next check
         LD DE, V_SHEET
         CALL rd16
         LD DE, V_TOTSH
@@ -359,10 +366,13 @@ do_qrcnv:
         INC HL
         LD DE, V_SHEET
         CALL wr16
-        ; FOFF += 266
+        ; FOFF += V_CAP
         LD DE, V_FOFF
         CALL rd16
-        LD DE, 266
+        PUSH HL
+        LD DE, V_CAP
+        CALL rd16               ; HL = CAP
+        POP DE                  ; DE = FOFF low word
         ADD HL, DE
         PUSH AF                 ; save carry (helpers clobber flags)
         LD DE, V_FOFF
@@ -539,47 +549,30 @@ pf_upper:                       ; A = char -> uppercase if a-z
         AND 0xDF
         RET
 
-; sheet_count: V_TOTSH = 1 if TLEN <= 271 else ceil(TLEN / 266).
-; TLEN (stream length) = FSIZE (data length) + NPLEN (name prefix length).
+; sheet_count: compute V_CAP and V_TOTSH from V_FSIZE (pure data length)
+; and V_NPLEN (filename length). Every sheet's payload starts with a header
+; of 4 + NPLEN bytes, so one sheet carries CAP = 271 - (4 + NPLEN) =
+; 267 - NPLEN data bytes. V_TOTSH = max(1, ceil(FSIZE / CAP)); a total over
+; 255 sheets is an Illegal function call error (E=5), because the sheet
+; number and sheet total in the header are single bytes.
 sheet_count:
-        ; V_TLEN = V_FSIZE + V_NPLEN (32-bit)
-        LD DE, V_FSIZE
-        CALL rd16
-        PUSH HL
+        ; V_CAP = 267 - NPLEN
         LD DE, V_NPLEN
-        CALL rd16
-        POP DE
-        ADD HL, DE
-        PUSH AF                 ; save carry (helpers clobber flags)
-        LD DE, V_TLEN
-        CALL wr16
-        LD DE, V_FSIZE + 2
-        CALL rd16
-        POP AF
-        JR NC, .sc_tlhi
-        INC HL
-.sc_tlhi:
-        LD DE, V_TLEN + 2
-        CALL wr16
-        ; if TLEN > 271 -> multi
-        LD DE, V_TLEN + 2
-        CALL rd16
-        LD A, H
-        OR L
-        JR NZ, .sc_multi        ; size >= 65536 -> multi
-        LD DE, V_TLEN
-        CALL rd16
-        LD DE, 272
+        CALL rd16               ; HL = name length (0..255)
+        LD A, L
+        LD HL, 267
+        LD E, A
+        LD D, 0
         OR A
         SBC HL, DE
-        JP C, .sc_one           ; size < 272 -> single
-.sc_multi:
-        ; nsheets = ceil(size / 266): repeated subtraction on a copy in V_DQ/V_DEC area
-        LD DE, V_TLEN
+        LD DE, V_CAP
+        CALL wr16
+        ; nsheets = ceil(FSIZE / CAP): repeated subtraction on a copy in V_DQ
+        LD DE, V_FSIZE
         CALL rd16
         LD DE, V_DQ
         CALL wr16
-        LD DE, V_TLEN + 2
+        LD DE, V_FSIZE + 2
         CALL rd16
         LD DE, V_DQ + 2
         CALL wr16
@@ -597,7 +590,7 @@ sheet_count:
         CALL rd16
         LD A, H
         OR L
-        JR Z, .sc_done
+        JR Z, .sc_chk
 .sc_cnt:
         ; TOTSH++
         LD DE, V_TOTSH
@@ -605,23 +598,32 @@ sheet_count:
         INC HL
         LD DE, V_TOTSH
         CALL wr16
-        ; if DQ <= 266 -> that was the last sheet
+        ; if DQ <= CAP -> that was the last sheet
         LD DE, V_DQ + 2
         CALL rd16
         LD A, H
         OR L
-        JR NZ, .sc_sub          ; high word set -> DQ > 266 for sure
+        JR NZ, .sc_sub          ; high word set -> DQ > CAP for sure
         LD DE, V_DQ
         CALL rd16
-        LD DE, 267
+        PUSH HL                 ; DQ low word
+        LD DE, V_CAP
+        CALL rd16               ; HL = CAP
+        INC HL                  ; HL = CAP + 1
+        POP DE                  ; DE = DQ low word
+        EX DE, HL               ; HL = DQ, DE = CAP + 1
         OR A
         SBC HL, DE
-        JR C, .sc_done          ; DQ <= 266 -> done
+        JR C, .sc_chk           ; DQ <= CAP -> done
 .sc_sub:
-        ; DQ -= 266 (32-bit)
+        ; DQ -= CAP (32-bit)
         LD DE, V_DQ
         CALL rd16
-        LD DE, 266
+        PUSH HL                 ; DQ low word
+        LD DE, V_CAP
+        CALL rd16               ; HL = CAP
+        POP DE                  ; DE = DQ low word
+        EX DE, HL               ; HL = DQ, DE = CAP
         OR A
         SBC HL, DE
         PUSH AF                 ; save borrow (helpers clobber flags)
@@ -635,149 +637,130 @@ sheet_count:
         LD DE, V_DQ + 2
         CALL wr16
         JR .sc_loop
-.sc_done:
-        RET
-.sc_one:
+.sc_chk:
+        ; TOTSH == 0 (empty data) -> 1 sheet; TOTSH > 255 -> error
+        LD DE, V_TOTSH
+        CALL rd16
+        LD A, H
+        OR A
+        JR NZ, .sc_toomany
+        LD A, L
+        OR A
+        JR NZ, .sc_ok
         LD HL, 1
         LD DE, V_TOTSH
         CALL wr16
+.sc_ok:
         RET
+.sc_toomany:
+        LD E, 5                 ; Illegal function call
+        JP throw_err
 
-; sheet_xlat: translate the current sheet's stream range into prefix/data
-; parts. Inputs: V_CNT (stream bytes in this sheet), V_FOFF (stream offset),
-; V_NPLEN. Outputs: V_PRE (prefix bytes in this sheet), V_DCNT (data bytes
-; in this sheet), V_DOFF (data offset, 32-bit).
-; The prefix is at most 256 bytes (name <= 255 + NUL) and a sheet holds 266
-; stream bytes, so prefix bytes can only occur in the first sheet (FOFF=0).
-sheet_xlat:
-        ; defaults: PRE = 0, DCNT = CNT, DOFF = FOFF
-        LD HL, 0
-        LD DE, V_PRE
-        CALL wr16
-        LD DE, V_CNT
-        CALL rd16
-        LD DE, V_DCNT
-        CALL wr16
+; sheet_setup: prepare the current sheet. Computes V_CNT (data bytes in
+; this sheet) and V_HDR (header size = 4 + V_NPLEN), and writes the header
+; into PAYLOAD: [V_ID][sheet number, 1-based][total sheets][name length]
+; [name bytes]. The sheet's data bytes follow at PAYLOAD + V_HDR.
+; Inputs: V_FSIZE, V_FOFF (data offset of this sheet), V_CAP, V_SHEET,
+; V_TOTSH, V_NPLEN, V_ID. V_DQ is used as scratch.
+sheet_setup:
+        ; remaining = FSIZE - FOFF (32-bit) -> V_DQ
         LD DE, V_FOFF
         CALL rd16
-        LD DE, V_DOFF
-        CALL wr16
-        LD DE, V_FOFF + 2
-        CALL rd16
-        LD DE, V_DOFF + 2
-        CALL wr16
-        ; no name -> defaults are final
-        LD DE, V_NPLEN
-        CALL rd16
-        LD A, H
-        OR L
-        RET Z
-        ; FOFF != 0 -> only DOFF changes: DOFF = FOFF - NPLEN
-        LD DE, V_FOFF
-        CALL rd16
-        LD A, H
-        OR L
-        JR NZ, .sx_sub
-        LD DE, V_FOFF + 2
-        CALL rd16
-        LD A, H
-        OR L
-        JR NZ, .sx_sub
-        ; FOFF == 0: PRE = min(NPLEN, CNT), DCNT = CNT - PRE, DOFF = 0
-        LD DE, V_NPLEN
-        CALL rd16
-        PUSH HL                 ; NPLEN
-        LD DE, V_CNT
-        CALL rd16               ; HL = CNT
-        POP DE                  ; DE = NPLEN
-        OR A
-        SBC HL, DE              ; CNT - NPLEN
-        JR NC, .sx_pre          ; CNT >= NPLEN -> PRE = NPLEN (in DE)
-        LD DE, V_CNT
-        CALL rd16
-        PUSH HL
-        POP DE                  ; DE = CNT (PRE = CNT)
-.sx_pre:
-        PUSH DE
-        POP HL                  ; HL = PRE
-        LD DE, V_PRE
-        CALL wr16
-        LD DE, V_PRE
-        CALL rd16
-        PUSH HL
-        LD DE, V_CNT
-        CALL rd16
+        PUSH HL                 ; FOFF low word
+        LD DE, V_FSIZE
+        CALL rd16               ; HL = FSIZE low word
         POP DE
         OR A
-        SBC HL, DE              ; DCNT = CNT - PRE
-        LD DE, V_DCNT
-        CALL wr16
-        LD HL, 0
-        LD DE, V_DOFF
-        CALL wr16
-        LD HL, 0                ; wr16 clobbers HL: reload for the high word
-        LD DE, V_DOFF + 2
-        CALL wr16
-        RET
-.sx_sub:
-        LD DE, V_FOFF
-        CALL rd16
-        PUSH HL
-        LD DE, V_NPLEN
-        CALL rd16               ; HL = NPLEN
-        POP DE                  ; DE = FOFF low
-        EX DE, HL               ; HL = FOFF low, DE = NPLEN
-        OR A
-        SBC HL, DE              ; HL = DOFF low
+        SBC HL, DE              ; HL = remaining low word
         PUSH AF                 ; save borrow (helpers clobber flags)
-        LD DE, V_DOFF
+        LD DE, V_DQ
         CALL wr16
         LD DE, V_FOFF + 2
         CALL rd16
-        POP AF
-        JR NC, .sx_nohi
-        DEC HL
-.sx_nohi:
-        LD DE, V_DOFF + 2
+        PUSH HL                 ; FOFF high word
+        LD DE, V_FSIZE + 2
+        CALL rd16               ; HL = FSIZE high word
+        POP DE
+        POP AF                  ; restore borrow
+        SBC HL, DE              ; HL = remaining high word
+        LD DE, V_DQ + 2
         CALL wr16
-        RET
-
-; fill_prefix: copy the V_PRE prefix bytes (the embedded name + NUL, stored
-; at O_NBUF) into PAYLOAD right after the multi-sheet header.
-fill_prefix:
-        LD DE, V_PRE
+        ; CNT = min(remaining, CAP)
+        LD DE, V_DQ + 2
         CALL rd16
         LD A, H
         OR L
-        RET Z
-        PUSH HL                 ; save count
-        LD DE, O_NBUF
-        CALL ws_ptr             ; HL = name buffer (src)
-        POP BC                  ; BC = count
-        PUSH HL                 ; save src
-        PUSH BC                 ; save count
+        JR NZ, .ss_full         ; remaining >= 65536 > CAP
+        LD DE, V_DQ
+        CALL rd16
+        PUSH HL                 ; remaining low word
+        LD DE, V_CAP
+        CALL rd16               ; HL = CAP
+        POP DE                  ; DE = remaining
+        EX DE, HL               ; HL = remaining, DE = CAP
+        OR A
+        SBC HL, DE
+        JR NC, .ss_full         ; remaining >= CAP -> CNT = CAP
+        LD DE, V_DQ
+        CALL rd16
+        LD DE, V_CNT
+        CALL wr16
+        JR .ss_hdr
+.ss_full:
+        LD DE, V_CAP
+        CALL rd16
+        LD DE, V_CNT
+        CALL wr16
+.ss_hdr:
+        ; V_HDR = 4 + NPLEN
+        LD DE, V_NPLEN
+        CALL rd16
+        INC HL
+        INC HL
+        INC HL
+        INC HL
+        LD DE, V_HDR
+        CALL wr16
+        ; header bytes via an IX cursor (the helpers never touch IX)
         LD DE, O_PAYLOAD
         CALL ws_ptr
         PUSH HL
-        LD DE, V_HDR
+        POP IX                  ; IX = &PAYLOAD
+        LD DE, V_ID
         CALL rd8
-        POP HL
-        LD E, A
-        LD D, 0
-        ADD HL, DE              ; HL = &PAYLOAD + HDR (dst)
-        EX DE, HL               ; DE = dst
-        POP BC                  ; BC = count
-        POP HL                  ; HL = src
+        LD (IX+0), A
+        INC IX
+        LD DE, V_SHEET
+        CALL rd16               ; HL = sheet number (1..255)
+        LD (IX+0), L
+        INC IX
+        LD DE, V_TOTSH
+        CALL rd16               ; HL = total sheets (1..255)
+        LD (IX+0), L
+        INC IX
+        LD DE, V_NPLEN
+        CALL rd16               ; HL = name length
+        LD (IX+0), L
+        INC IX
+        LD A, H
+        OR L
+        RET Z                   ; no name
+        PUSH HL
+        POP BC                  ; BC = name length
+        LD DE, O_NBUF
+        CALL ws_ptr             ; HL = name (src)
+        PUSH IX
+        POP DE                  ; DE = destination in PAYLOAD
         LDIR
         RET
 
 ; set_name: HL = source address, A = length (1..255). Copies the name into
-; O_NBUF, appends a NUL byte and sets V_NPLEN = length + 1.
+; O_NBUF and sets V_NPLEN = length. (No terminator: the length travels in
+; every sheet's header.)
 set_name:
         PUSH HL                 ; save src (wr16 clobbers HL)
         LD L, A
         LD H, 0
-        INC HL                  ; HL = len + 1
         LD DE, V_NPLEN
         CALL wr16
         POP HL                  ; HL = src
@@ -788,125 +771,33 @@ set_name:
         POP HL                  ; HL = src
         LD C, A
         LD B, 0                 ; BC = len
-        LDIR                    ; copy name; DE = &NBUF + len
-        XOR A
-        LD (DE), A              ; NUL terminator
+        LDIR
         RET
 
-; file_fill_sheet: read current sheet's bytes into PAYLOAD (+header if multi),
-; set V_PLEN. Uses V_FOFF, V_FSIZE, V_SHEET, V_TOTSH.
+; file_fill_sheet: write the sheet header (sheet_setup), then read the
+; current sheet's data bytes from the open file into PAYLOAD + V_HDR.
+; Ends via sheet_plen (V_PLEN = V_HDR + V_CNT, version selection).
+; Uses V_FOFF, V_FSIZE, V_SHEET, V_TOTSH, V_CAP.
 file_fill_sheet:
-        ; multi? TOTSH > 1
-        LD DE, V_TOTSH
-        CALL rd16
-        LD A, H
-        OR A
-        JR NZ, .ff_multi
-        LD A, L
-        CP 2
-        JR NC, .ff_multi
-        XOR A
-        LD DE, V_HDR
-        CALL wr8                ; HDR = 0
-        ; count = TLEN (<= 271)
-        LD DE, V_TLEN
-        CALL rd16
-        LD DE, V_CNT
-        CALL wr16
-        JR .ff_read
-.ff_multi:
-        LD A, 5
-        LD DE, V_HDR
-        CALL wr8
-        ; if TLEN high word != FOFF high word, remaining > 65535 -> full sheet
-        LD DE, V_TLEN + 2
-        CALL rd16
-        PUSH HL
-        LD DE, V_FOFF + 2
-        CALL rd16
-        POP DE
-        OR A
-        SBC HL, DE
-        JR NZ, .ff_full
-        ; remaining = TLEN - FOFF (low words) -> if > 266 count=266 else remaining
-        LD DE, V_FOFF
-        CALL rd16
-        PUSH HL                 ; push FOFF
-        LD DE, V_TLEN
-        CALL rd16               ; HL = TLEN
-        POP DE                  ; DE = FOFF
-        OR A
-        SBC HL, DE              ; HL = remaining
-        LD DE, 267
-        OR A
-        SBC HL, DE
-        JR NC, .ff_full         ; remaining >= 267 -> 266
-        LD DE, V_FOFF
-        CALL rd16
-        PUSH HL
-        LD DE, V_TLEN
-        CALL rd16
-        POP DE
-        OR A
-        SBC HL, DE              ; HL = remaining
-        LD DE, V_CNT
-        CALL wr16
-        JR .ff_hdr
-.ff_full:
-        LD HL, 266
-        LD DE, V_CNT
-        CALL wr16
-.ff_hdr:
-        ; header: 0x51, sheet# BE, total BE at PAYLOAD[0..4]
+        CALL sheet_setup        ; header + V_CNT / V_HDR for this sheet
+        ; set DMA = &PAYLOAD + HDR
         LD DE, O_PAYLOAD
         CALL ws_ptr
-        LD (HL), 0x51
-        INC HL
-        PUSH HL
-        LD DE, V_SHEET
-        CALL rd16
-        POP DE
-        EX DE, HL
-        LD (HL), D
-        INC HL
-        LD (HL), E
-        INC HL
-        PUSH HL
-        LD DE, V_TOTSH
-        CALL rd16
-        POP DE
-        EX DE, HL
-        LD (HL), D
-        INC HL
-        LD (HL), E
-.ff_read:
-        CALL sheet_xlat         ; -> V_PRE / V_DCNT / V_DOFF for this sheet
-        CALL fill_prefix        ; write prefix bytes after the header
-        ; set DMA = &PAYLOAD + HDR + PRE
-        LD DE, O_PAYLOAD
-        CALL ws_ptr
+        PUSH HL                 ; &PAYLOAD
         LD DE, V_HDR
-        PUSH HL
-        CALL rd8
-        POP HL
-        LD E, A
-        LD D, 0
-        ADD HL, DE
-        PUSH HL
-        LD DE, V_PRE
-        CALL rd16
-        POP DE
+        CALL rd16               ; HL = HDR
+        POP DE                  ; DE = &PAYLOAD
         ADD HL, DE
         EX DE, HL               ; DE = DMA addr
         LD C, 0x1A
         CALL BDOS
-        ; random record = DOFF (FCB+33, 4 bytes)
+        ; random record = FOFF (FCB+33, 4 bytes)
         LD DE, V_FCB
         CALL ws_ptr
         LD DE, 33
         ADD HL, DE
         PUSH HL
-        LD DE, V_DOFF
+        LD DE, V_FOFF
         CALL rd16
         POP DE
         EX DE, HL
@@ -915,15 +806,15 @@ file_fill_sheet:
         LD (HL), D
         INC HL
         PUSH HL
-        LD DE, V_DOFF + 2
+        LD DE, V_FOFF + 2
         CALL rd16
         POP DE
         EX DE, HL
         LD (HL), E
         INC HL
         LD (HL), D
-        ; random block read: HL = DCNT records of 1 byte
-        LD DE, V_DCNT
+        ; random block read: HL = CNT records of 1 byte
+        LD DE, V_CNT
         CALL rd16
         LD A, H
         OR L
@@ -936,36 +827,27 @@ file_fill_sheet:
         LD C, 0x27
         CALL BDOS
 .ff_noread:
-        ; PLEN = CNT + HDR
-        LD DE, V_CNT
-        CALL rd16
-        LD DE, V_HDR
-        PUSH HL
-        CALL rd8
-        POP HL
-        LD E, A
-        LD D, 0
-        ADD HL, DE
-        LD DE, V_PLEN
-        CALL wr16
-        ; choose version for this sheet
-        LD DE, V_PLEN
-        CALL rd16
-        JP choose_version
+        JP sheet_plen
 do_qrlist:
         PUSH HL                 ; entry text ptr (claim_ws clobbers HL)
         CALL claim_ws
         POP HL
         CALL arg_parse          ; HL -> terminator on return
         PUSH HL                 ; save return text pointer
-        ; dispatch on mode
+        ; dispatch on mode (and set the payload identifier)
         LD DE, V_LMODE
         CALL rd8
         CP 'A'
         JR Z, .ql_ascii
+        LD A, 'L'
+        LD DE, V_ID
+        CALL wr8                ; identifier 'L' (QRLIST binary)
         CALL qrlist_span        ; binary: sets V_SRC, V_FSIZE from range
         JR .ql_sheets
 .ql_ascii:
+        LD A, 'A'
+        LD DE, V_ID
+        CALL wr8                ; identifier 'A' (QRLIST ASCII)
         CALL qrlist_text_size   ; ASCII: total text length -> V_FSIZE
 .ql_sheets:
         CALL sheet_count
@@ -1008,9 +890,13 @@ do_qrlist:
         INC HL
         LD DE, V_SHEET
         CALL wr16
+        ; FOFF += V_CAP
         LD DE, V_FOFF
         CALL rd16
-        LD DE, 266
+        PUSH HL
+        LD DE, V_CAP
+        CALL rd16               ; HL = CAP
+        POP DE                  ; DE = FOFF low word
         ADD HL, DE
         PUSH AF
         LD DE, V_FOFF
@@ -1030,14 +916,190 @@ do_qrlist:
         OR A                    ; claim the statement
         RET
 
+; ================= QRBSAVE =================
+; CALL QRBSAVE(start, end [, filename]): display the memory bytes from
+; start to end (end inclusive, BSAVE style) as QR sheets, reading memory
+; exactly as the CPU sees it (PEEK equivalent). Identifier 'B'.
+do_qrbsave:
+        PUSH HL                 ; entry text ptr (claim_ws clobbers HL)
+        CALL claim_ws
+        POP HL
+        CALL bsave_parse        ; HL -> terminator on return
+        PUSH HL                 ; save return text pointer
+        ; FSIZE = end - start + 1 (start > end is an error)
+        LD DE, V_LSTART
+        CALL rd16
+        PUSH HL                 ; start
+        LD DE, V_LEND
+        CALL rd16               ; HL = end
+        POP DE                  ; DE = start
+        OR A
+        SBC HL, DE              ; HL = end - start
+        JR NC, .qb_len          ; start <= end -> continue
+        LD E, 5                 ; start > end: Illegal function call
+        JP throw_err
+.qb_len:
+        INC HL                  ; HL = length (0 iff the length is 65536;
+                                ; note INC HL does not affect the flags)
+        PUSH HL                 ; save length (wr16 clobbers HL)
+        LD DE, V_FSIZE
+        CALL wr16
+        POP HL                  ; HL = length
+        LD A, H
+        OR L
+        LD HL, 0
+        JR NZ, .qb_fhi
+        INC HL                  ; length 65536 -> high word 1
+.qb_fhi:
+        LD DE, V_FSIZE + 2
+        CALL wr16
+        ; V_SRC = start address
+        LD DE, V_LSTART
+        CALL rd16
+        LD DE, V_SRC
+        CALL wr16
+        LD A, 'B'
+        LD DE, V_ID
+        CALL wr8                ; identifier 'B' (QRBSAVE)
+        CALL sheet_count
+        CALL screen_save
+        CALL screen_qr
+        LD HL, 1
+        LD DE, V_SHEET
+        CALL wr16
+        XOR A
+        LD DE, V_FOFF
+        CALL wr8
+        LD DE, V_FOFF + 1
+        CALL wr8
+        LD DE, V_FOFF + 2
+        CALL wr8
+        LD DE, V_FOFF + 3
+        CALL wr8
+.qb_sheet:
+        CALL mem_fill_sheet
+        CALL draw_sheet
+        LD DE, V_SHEET
+        CALL rd16
+        LD DE, V_TOTSH
+        PUSH HL
+        CALL rd16
+        POP DE
+        OR A
+        SBC HL, DE
+        JR Z, .qb_done
+        LD DE, V_SHEET
+        CALL rd16
+        INC HL
+        LD DE, V_SHEET
+        CALL wr16
+        ; FOFF += V_CAP
+        LD DE, V_FOFF
+        CALL rd16
+        PUSH HL
+        LD DE, V_CAP
+        CALL rd16               ; HL = CAP
+        POP DE                  ; DE = FOFF low word
+        ADD HL, DE
+        PUSH AF
+        LD DE, V_FOFF
+        CALL wr16
+        LD DE, V_FOFF + 2
+        CALL rd16
+        POP AF
+        JR NC, .qb_noffhi
+        INC HL
+.qb_noffhi:
+        LD DE, V_FOFF + 2
+        CALL wr16
+        JR .qb_sheet
+.qb_done:
+        CALL screen_restore
+        POP HL                  ; return text pointer
+        OR A                    ; claim the statement
+        RET
+
+; bsave_parse: parse QRBSAVE arguments from text at HL. Both addresses are
+; numeric expressions (required); the filename is an optional string
+; expression (omitted or "" = no name).
+; Sets V_LSTART, V_LEND, V_NPLEN (+ name bytes at O_NBUF).
+; Returns HL just past ')'. Throws E=2 syntax, E=13 type mismatch.
+bsave_parse:
+        PUSH HL
+        LD HL, 0
+        LD DE, V_NPLEN
+        CALL wr16
+        POP HL
+        LD A, (HL)
+        CP '('
+        JR NZ, .bp_syntax       ; the parentheses are required
+        INC HL
+        ; ---- item 1: start address (required)
+        CALL qp_peek
+        CP ')'
+        JR Z, .bp_syntax
+        CP ','
+        JR Z, .bp_syntax
+        CALL eval_num           ; -> BC = value, HL at the delimiter
+        PUSH HL
+        LD H, B
+        LD L, C
+        LD DE, V_LSTART
+        CALL wr16
+        POP HL
+        CALL qp_delim           ; Z: ')' consumed; NZ: ',' consumed
+        JR Z, .bp_syntax        ; ')' after item 1: end address missing
+        ; ---- item 2: end address (required)
+        CALL qp_peek
+        CP ')'
+        JR Z, .bp_syntax
+        CP ','
+        JR Z, .bp_syntax
+        CALL eval_num
+        PUSH HL
+        LD H, B
+        LD L, C
+        LD DE, V_LEND
+        CALL wr16
+        POP HL
+        CALL qp_delim
+        RET Z                   ; ')' consumed: no filename
+        ; ---- item 3: filename (optional)
+        CALL qp_peek
+        CP ')'
+        JR Z, .bp_close
+        CP ','
+        JR Z, .bp_syntax        ; a 4th item would follow
+        CALL eval_str           ; -> V_TMPC = length, V_GP = address
+        PUSH HL                 ; save text pointer
+        LD DE, V_TMPC
+        CALL rd8
+        OR A
+        JR Z, .bp_i3done        ; empty string: no name
+        PUSH AF                 ; save length (rd16 clobbers A)
+        LD DE, V_GP
+        CALL rd16               ; HL = string address
+        POP AF                  ; A = length
+        CALL set_name           ; copy name to O_NBUF, set V_NPLEN
+.bp_i3done:
+        POP HL
+        CALL qp_delim
+        RET Z                   ; ')' consumed: done
+.bp_syntax:
+        LD E, 2                 ; Syntax error
+        JP throw_err
+.bp_close:
+        INC HL                  ; consume ')'
+        RET
+
 ; arg_parse: parse QRLIST arguments from text at HL.
 ; Every argument is an expression evaluated with FRMEVL (variables,
 ; operators and functions are all allowed):
 ;   1: start line (numeric; default 0)
 ;   2: end line   (numeric; default 65529)
 ;   3: mode       (string "B"/"A"; default "B"; "" keeps the default)
-;   4: filename   (string; embedded in the QR payload as name + NUL.
-;                  Omitted or "" means no embedded name)
+;   4: filename   (string; carried in every sheet's header.
+;                  Omitted or "" means no name)
 ; Any item may be omitted (bare comma, or ')' ends the list early).
 ; Sets V_LSTART, V_LEND, V_LMODE, V_NPLEN (+ name bytes at O_NBUF).
 ; Returns HL just past ')'. Throws E=2 syntax, E=5 bad mode,
@@ -1434,96 +1496,13 @@ qrlist_span:
         CALL wr8
         RET
 
-; sheet_params: compute V_HDR/V_CNT for the current sheet (shared by the
-; memory and text fillers) and write the multi-sheet header into PAYLOAD.
-sheet_params:
-        LD DE, V_TOTSH
-        CALL rd16
-        LD A, H
-        OR A
-        JR NZ, .mf_multi
-        LD A, L
-        CP 2
-        JR NC, .mf_multi
-        XOR A
-        LD DE, V_HDR
-        CALL wr8                ; HDR = 0 (single sheet)
-        LD DE, V_TLEN
-        CALL rd16
-        LD DE, V_CNT
-        CALL wr16
-        JR .sp_done
-.mf_multi:
-        LD A, 5
-        LD DE, V_HDR
-        CALL wr8
-        LD DE, V_TLEN + 2
-        CALL rd16
-        PUSH HL
-        LD DE, V_FOFF + 2
-        CALL rd16
-        POP DE
-        OR A
-        SBC HL, DE
-        JR NZ, .mf_full         ; high words differ -> full sheet
-        LD DE, V_FOFF
-        CALL rd16
-        PUSH HL
-        LD DE, V_TLEN
-        CALL rd16
-        POP DE
-        OR A
-        SBC HL, DE              ; remaining
-        LD DE, 267
-        OR A
-        SBC HL, DE
-        JR NC, .mf_full         ; remaining >= 267 -> 266
-        LD DE, V_FOFF
-        CALL rd16
-        PUSH HL
-        LD DE, V_TLEN
-        CALL rd16
-        POP DE
-        OR A
-        SBC HL, DE
-        LD DE, V_CNT
-        CALL wr16
-        JR .mf_hdr
-.mf_full:
-        LD HL, 266
-        LD DE, V_CNT
-        CALL wr16
-.mf_hdr:
-        LD DE, O_PAYLOAD
-        CALL ws_ptr
-        LD (HL), 0x51
-        INC HL
-        PUSH HL
-        LD DE, V_SHEET
-        CALL rd16
-        POP DE
-        EX DE, HL
-        LD (HL), D
-        INC HL
-        LD (HL), E
-        INC HL
-        PUSH HL
-        LD DE, V_TOTSH
-        CALL rd16
-        POP DE
-        EX DE, HL
-        LD (HL), D
-        INC HL
-        LD (HL), E
-.sp_done:
-        RET
-
+; mem_fill_sheet: write the sheet header (sheet_setup), then copy the
+; current sheet's data bytes from memory (V_SRC + V_FOFF, CPU view) into
+; PAYLOAD + V_HDR. Used by QRLIST binary and by QRBSAVE.
 mem_fill_sheet:
-        CALL sheet_params
-        CALL sheet_xlat         ; -> V_PRE / V_DCNT / V_DOFF for this sheet
-        CALL fill_prefix        ; write prefix bytes after the header
-        ; fetch: LDIR from (V_SRC + DOFF) to &PAYLOAD+HDR+PRE, count DCNT
-        LD DE, V_DCNT
+        CALL sheet_setup
+        ; fetch: LDIR from (V_SRC + FOFF) to &PAYLOAD+HDR, count CNT
+        LD DE, V_CNT
         CALL rd16
         LD B, H
         LD C, L                 ; BC = count
@@ -1533,25 +1512,18 @@ mem_fill_sheet:
         LD DE, V_SRC
         CALL rd16
         PUSH HL                 ; src base
-        LD DE, V_DOFF
+        LD DE, V_FOFF
         CALL rd16               ; HL = offset (low word)
         POP DE                  ; DE = src base
         ADD HL, DE              ; HL = src
         PUSH HL
         LD DE, O_PAYLOAD
         CALL ws_ptr
-        PUSH HL
+        PUSH HL                 ; &PAYLOAD
         LD DE, V_HDR
-        CALL rd8
-        POP HL
-        LD E, A
-        LD D, 0
-        ADD HL, DE              ; HL = &PAYLOAD + HDR
-        PUSH HL
-        LD DE, V_PRE
-        CALL rd16               ; HL = PRE
-        POP DE
-        ADD HL, DE              ; HL = &PAYLOAD + HDR + PRE (dst)
+        CALL rd16               ; HL = HDR
+        POP DE                  ; DE = &PAYLOAD
+        ADD HL, DE              ; HL = &PAYLOAD + HDR (dst)
         EX DE, HL               ; DE = dst
         POP HL                  ; HL = src
         LDIR
@@ -1563,12 +1535,10 @@ mem_fill_sheet:
 sheet_plen:
         LD DE, V_CNT
         CALL rd16
-        LD DE, V_HDR
         PUSH HL
-        CALL rd8
-        POP HL
-        LD E, A
-        LD D, 0
+        LD DE, V_HDR
+        CALL rd16
+        POP DE
         ADD HL, DE
         LD DE, V_PLEN
         CALL wr16
@@ -1576,40 +1546,32 @@ sheet_plen:
         CALL rd16
         JP choose_version
 
-; txt_fill_sheet: ASCII filler - regenerate the detokenized text, skipping
-; V_FOFF bytes and storing V_CNT bytes into PAYLOAD (+header via sheet_params)
+; txt_fill_sheet: ASCII filler - write the sheet header (sheet_setup),
+; then regenerate the detokenized text, skipping V_FOFF bytes and storing
+; V_CNT bytes into PAYLOAD + V_HDR
 txt_fill_sheet:
-        CALL sheet_params
-        CALL sheet_xlat         ; -> V_PRE / V_DCNT / V_DOFF for this sheet
-        CALL fill_prefix        ; write prefix bytes after the header
+        CALL sheet_setup
         LD DE, O_PAYLOAD
         CALL ws_ptr
+        PUSH HL                 ; &PAYLOAD
         LD DE, V_HDR
-        PUSH HL
-        CALL rd8
-        POP HL
-        LD E, A
-        LD D, 0
-        ADD HL, DE
-        PUSH HL
-        LD DE, V_PRE
-        CALL rd16               ; HL = PRE
-        POP DE
+        CALL rd16               ; HL = HDR
+        POP DE                  ; DE = &PAYLOAD
         ADD HL, DE
         LD DE, V_DST
-        CALL wr16               ; DST = &PAYLOAD + HDR + PRE
-        LD DE, V_DOFF
+        CALL wr16               ; DST = &PAYLOAD + HDR
+        LD DE, V_FOFF
         CALL rd16
         LD DE, V_DSKIP
         CALL wr16
-        LD DE, V_DOFF + 2
+        LD DE, V_FOFF + 2
         CALL rd16
         LD DE, V_DSKIP + 2
-        CALL wr16               ; DSKIP = DOFF (32-bit)
-        LD DE, V_DCNT
+        CALL wr16               ; DSKIP = FOFF (32-bit)
+        LD DE, V_CNT
         CALL rd16
         LD DE, V_DWANT
-        CALL wr16               ; DWANT = DCNT
+        CALL wr16               ; DWANT = CNT
         CALL detok_pass
         JP sheet_plen
 
@@ -2617,6 +2579,7 @@ cmp_name:
 
 name_qrcnv:     DB "QRCNV", 0
 name_qrlist:    DB "QRLIST", 0
+name_qrbsave:   DB "QRBSAVE", 0
         IFDEF DEV
 name_qrtst:     DB "QRTST", 0
 name_qrtst2:    DB "QRT2", 0
