@@ -920,13 +920,17 @@ do_qrlist:
 ; CALL QRBSAVE(start, end [, filename]): display the memory bytes from
 ; start to end (end inclusive, BSAVE style) as QR sheets, reading memory
 ; exactly as the CPU sees it (PEEK equivalent). Identifier 'B'.
+; The data stream starts with the same 7-byte header as a BSAVE file:
+; [0xFE][start LE][end LE][exec LE], where exec = start (what BSAVE
+; stores when no entry address is given), followed by the memory bytes.
+; V_FSIZE is the whole stream length (memory length + 7).
 do_qrbsave:
         PUSH HL                 ; entry text ptr (claim_ws clobbers HL)
         CALL claim_ws
         POP HL
         CALL bsave_parse        ; HL -> terminator on return
         PUSH HL                 ; save return text pointer
-        ; FSIZE = end - start + 1 (start > end is an error)
+        ; stream length = (end - start + 1) + 7 (start > end is an error)
         LD DE, V_LSTART
         CALL rd16
         PUSH HL                 ; start
@@ -939,20 +943,32 @@ do_qrbsave:
         LD E, 5                 ; start > end: Illegal function call
         JP throw_err
 .qb_len:
-        INC HL                  ; HL = length (0 iff the length is 65536;
-                                ; note INC HL does not affect the flags)
-        PUSH HL                 ; save length (wr16 clobbers HL)
-        LD DE, V_FSIZE
-        CALL wr16
-        POP HL                  ; HL = length
+        INC HL                  ; HL = memory length low word (0 iff the
+                                ; length is 65536; INC HL keeps the flags)
         LD A, H
         OR L
+        JR Z, .qb_len64k        ; length 65536 -> stream length 65543
+        LD DE, 7
+        ADD HL, DE              ; HL = stream length low word
+        PUSH AF                 ; save carry (helpers clobber HL/flags)
+        LD DE, V_FSIZE
+        CALL wr16
+        POP AF                  ; restore carry
         LD HL, 0
-        JR NZ, .qb_fhi
-        INC HL                  ; length 65536 -> high word 1
-.qb_fhi:
+        JR NC, .qb_lenhi
+        INC HL                  ; carry -> stream length high word 1
+.qb_lenhi:
         LD DE, V_FSIZE + 2
         CALL wr16
+        JR .qb_src
+.qb_len64k:
+        LD HL, 7                ; 65543 = 0x10007: low word 7, high word 1
+        LD DE, V_FSIZE
+        CALL wr16
+        LD HL, 1
+        LD DE, V_FSIZE + 2
+        CALL wr16
+.qb_src:
         ; V_SRC = start address
         LD DE, V_LSTART
         CALL rd16
@@ -977,7 +993,7 @@ do_qrbsave:
         LD DE, V_FOFF + 3
         CALL wr8
 .qb_sheet:
-        CALL mem_fill_sheet
+        CALL bsave_fill_sheet
         CALL draw_sheet
         LD DE, V_SHEET
         CALL rd16
@@ -1498,7 +1514,8 @@ qrlist_span:
 
 ; mem_fill_sheet: write the sheet header (sheet_setup), then copy the
 ; current sheet's data bytes from memory (V_SRC + V_FOFF, CPU view) into
-; PAYLOAD + V_HDR. Used by QRLIST binary and by QRBSAVE.
+; PAYLOAD + V_HDR. Used by QRLIST binary. (QRBSAVE has its own filler,
+; bsave_fill_sheet below, because its stream starts with a BSAVE header.)
 mem_fill_sheet:
         CALL sheet_setup
         ; fetch: LDIR from (V_SRC + FOFF) to &PAYLOAD+HDR, count CNT
@@ -1528,6 +1545,104 @@ mem_fill_sheet:
         POP HL                  ; HL = src
         LDIR
 .mf_nofetch:
+        JP sheet_plen
+
+; bsave_fill_sheet: QRBSAVE filler. Like mem_fill_sheet, but the data
+; stream is [7-byte BSAVE header][memory bytes]: stream offsets 0..6 are
+; the header [0xFE][start LE][end LE][exec=start LE] and offsets >= 7 are
+; the memory bytes from V_SRC on. The header is 7 bytes and V_CAP >= 12
+; always (267 - 255), so it lies entirely in sheet 1 (V_FOFF = 0); later
+; sheets copy from V_SRC + V_FOFF - 7. V_FOFF's high word is 0 on every
+; sheet here (stream length <= 65543, and a sheet boundary at or past
+; 65536 would need a total beyond the 255-sheet limit), so - like
+; mem_fill_sheet - only its low word is used.
+bsave_fill_sheet:
+        CALL sheet_setup
+        ; fetch: count CNT
+        LD DE, V_CNT
+        CALL rd16
+        LD B, H
+        LD C, L                 ; BC = count
+        LD A, B
+        OR C
+        JP Z, .bf_nofetch
+        ; sheet 1 (V_FOFF == 0, both words)?
+        LD DE, V_FOFF
+        CALL rd16
+        LD A, H
+        OR L
+        JR NZ, .bf_mem
+        LD DE, V_FOFF + 2
+        CALL rd16
+        LD A, H
+        OR L
+        JR NZ, .bf_mem
+        ; ---- sheet 1: write the 7-byte BSAVE header at PAYLOAD + V_HDR
+        LD DE, O_PAYLOAD
+        CALL ws_ptr
+        PUSH HL                 ; &PAYLOAD
+        LD DE, V_HDR
+        CALL rd16               ; HL = HDR
+        POP DE                  ; DE = &PAYLOAD
+        ADD HL, DE              ; HL = &PAYLOAD + HDR (data destination)
+        PUSH HL
+        POP IX                  ; IX = data destination
+        LD (IX+0), 0xFE
+        LD DE, V_LSTART
+        CALL rd16               ; HL = start
+        LD (IX+1), L
+        LD (IX+2), H
+        PUSH HL                 ; save start (rd16 clobbers HL)
+        LD DE, V_LEND
+        CALL rd16               ; HL = end
+        LD (IX+3), L
+        LD (IX+4), H
+        POP HL                  ; HL = start again (exec address)
+        LD (IX+5), L
+        LD (IX+6), H
+        ; copy CNT - 7 memory bytes from V_SRC to PAYLOAD + V_HDR + 7
+        ; (CNT >= 8 on sheet 1: stream length >= 8 and V_CAP >= 12)
+        LD DE, V_CNT
+        CALL rd16
+        LD DE, -7
+        ADD HL, DE
+        PUSH HL                 ; save CNT - 7
+        LD DE, V_SRC
+        CALL rd16               ; HL = src (= start address)
+        PUSH HL                 ; save src
+        PUSH IX
+        POP HL                  ; HL = data destination
+        LD DE, 7
+        ADD HL, DE              ; HL = destination + 7
+        EX DE, HL               ; DE = destination
+        POP HL                  ; HL = src
+        POP BC                  ; BC = CNT - 7
+        LDIR
+        JP sheet_plen
+.bf_mem:
+        ; later sheets: LDIR from (V_SRC + FOFF - 7) to &PAYLOAD+HDR,
+        ; count CNT (BC still holds it: the helpers preserve BC)
+        LD DE, V_SRC
+        CALL rd16
+        PUSH HL                 ; src base
+        LD DE, V_FOFF
+        CALL rd16               ; HL = offset (low word)
+        LD DE, -7
+        ADD HL, DE              ; HL = offset - 7
+        POP DE                  ; DE = src base
+        ADD HL, DE              ; HL = src
+        PUSH HL
+        LD DE, O_PAYLOAD
+        CALL ws_ptr
+        PUSH HL                 ; &PAYLOAD
+        LD DE, V_HDR
+        CALL rd16               ; HL = HDR
+        POP DE                  ; DE = &PAYLOAD
+        ADD HL, DE              ; HL = &PAYLOAD + HDR (dst)
+        EX DE, HL               ; DE = dst
+        POP HL                  ; HL = src
+        LDIR
+.bf_nofetch:
         JP sheet_plen
 
 
