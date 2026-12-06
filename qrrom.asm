@@ -28,6 +28,15 @@ CHGET   EQU 0x009F
 CALSLT  EQU 0x001C
 FRMEVL  EQU 0x4C64
 ERRADR  EQU 0x406F            ; BASIC error handler (E = code); 0x475A is the FCERR stub
+ENASLT  EQU 0x0024
+CHSNS   EQU 0x009C
+BREAKX  EQU 0x00B7
+CURLIN  EQU 0xF41C            ; current line number (0xFFFF in direct mode)
+SAVSP   EQU 0xF6B1            ; SP saved by the interpreter at statement start
+EVTFLG  EQU 0xFC9B            ; KEYINT event latch (3 = Ctrl+STOP pressed)
+STPTRP  EQU 0xFC6A            ; ON STOP trap entry in TRPTBL (bit 0 = enabled)
+BRKENT  EQU 0x63E6            ; BASIC break handler entry in the main ROM
+TRAPMK  EQU 0x0EF1            ; main ROM routine: mark trap entry at (HL) occurred
 
 WS_SIZE EQU 2560
 ; workspace buffer offsets
@@ -148,6 +157,7 @@ V_CAP     EQU O_VARS+273 ; dw (per-sheet data capacity = 271 - (4 + V_NPLEN))
 V_ID      EQU O_VARS+275 ; db (payload identifier: 'F' QRCNV, 'L' QRLIST binary,
                          ;     'A' QRLIST ASCII, 'B' QRBSAVE)
 V_HDR     EQU O_VARS+277 ; dw (sheet header size = 4 + V_NPLEN)
+V_TRAMP   EQU O_VARS+279 ; 24 bytes (break trampoline, copied to RAM)
 ; The filename (<= 255 bytes, no terminator) is stored in its own buffer at
 ; the end of the workspace: every sheet's header copies it, and it must
 ; survive draw_sheet (build_codewords overwrites O_DCW), so it cannot live
@@ -351,6 +361,22 @@ do_qrcnv:
 .qc_sheet:
         CALL file_fill_sheet    ; reads current sheet into PAYLOAD, sets V_PLEN
         CALL draw_sheet
+        JR NC, .qc_adv          ; normal key -> advance
+        ; abort requested (A=1: Break, A=2: quiet return, ON STOP trap)
+        PUSH AF
+        LD DE, V_FCB
+        CALL ws_ptr
+        EX DE, HL
+        LD C, 0x10
+        CALL BDOS               ; close the file, as in .qc_done
+        CALL screen_restore
+        POP AF
+        POP HL                  ; return text pointer
+        DEC A
+        JP Z, do_break          ; A=1 -> BASIC Break (never returns)
+        OR A                    ; A=2 -> claim and return normally
+        RET
+.qc_adv:
         ; advance: SHEET++, FOFF += V_CAP - done inside next check
         LD DE, V_SHEET
         CALL rd16
@@ -876,6 +902,17 @@ do_qrlist:
         CALL txt_fill_sheet
 .ql_draw:
         CALL draw_sheet
+        JR NC, .ql_adv          ; normal key -> advance
+        ; abort requested (A=1: Break, A=2: quiet return, ON STOP trap)
+        PUSH AF
+        CALL screen_restore
+        POP AF
+        POP HL                  ; return text pointer
+        DEC A
+        JP Z, do_break          ; A=1 -> BASIC Break (never returns)
+        OR A                    ; A=2 -> claim and return normally
+        RET
+.ql_adv:
         LD DE, V_SHEET
         CALL rd16
         LD DE, V_TOTSH
@@ -995,6 +1032,17 @@ do_qrbsave:
 .qb_sheet:
         CALL bsave_fill_sheet
         CALL draw_sheet
+        JR NC, .qb_adv          ; normal key -> advance
+        ; abort requested (A=1: Break, A=2: quiet return, ON STOP trap)
+        PUSH AF
+        CALL screen_restore
+        POP AF
+        POP HL                  ; return text pointer
+        DEC A
+        JP Z, do_break          ; A=1 -> BASIC Break (never returns)
+        OR A                    ; A=2 -> claim and return normally
+        RET
+.qb_adv:
         LD DE, V_SHEET
         CALL rd16
         LD DE, V_TOTSH
@@ -4826,11 +4874,93 @@ screen_restore:
         CALL CHGMOD
         RET
 
+; wait_key: wait for a key while a sheet is displayed.
+; Returns: carry clear, A=0 -> a normal key was pressed (advance)
+;          carry set,   A=1 -> abort with BASIC Break (ESC key, or
+;                              Ctrl+STOP with the ON STOP trap disabled)
+;          carry set,   A=2 -> abort quietly: Ctrl+STOP with the ON STOP
+;                              trap enabled; the trap has been marked and
+;                              BASIC performs the GOSUB when the CALL
+;                              statement returns (native behaviour)
 wait_key:
         LD HL, (GETPNT)
         LD (PUTPNT), HL         ; flush keyboard buffer
+.wk_loop:
+        CALL BREAKX             ; Ctrl+STOP held right now?
+        JR C, .wk_stop
+        LD A, (EVTFLG)          ; latched Ctrl+STOP event (e.g. pressed
+        CP 3                    ;   during QR generation, since released)
+        JR Z, .wk_stop
+        CALL CHSNS
+        JR Z, .wk_loop          ; no key yet
         CALL CHGET
+        CP 0x1B                 ; ESC?
+        JR Z, .wk_break
+        XOR A                   ; normal key: A=0, carry clear
         RET
+.wk_break:
+        LD A, 1
+        SCF
+        RET
+.wk_stop:
+        ; consume the latched event (as BASIC's own check does), so it
+        ; cannot fire a second time at the next statement boundary
+        DI
+        LD A, (EVTFLG)
+        CP 3
+        JR NZ, .wk_st2
+        XOR A
+        LD (EVTFLG), A
+.wk_st2:
+        EI
+        ; ON STOP trap enabled? (BASIC's own test at 0x0549 in the main
+        ; ROM: only bit 0 of the trap entry decides)
+        LD A, (STPTRP)
+        RRCA
+        JR NC, .wk_break        ; not enabled -> plain Break
+        LD HL, STPTRP
+        DI
+        CALL TRAPMK             ; mark the trap as occurred
+        EI
+        LD A, 2
+        SCF
+        RET
+
+; do_break: transfer to BASIC's own break handler (BRKENT in the main
+; ROM), replicating the state the interpreter's break check creates:
+; A=0 / Z set, SP = (SAVSP), one word pushed, HL = text pointer. The
+; handler prints "Break in <line>" (just "Break" in direct mode) and
+; returns to direct mode; the program does not continue. Never returns.
+; Input: HL = text pointer (the CALL statement's return pointer).
+do_break:
+        PUSH HL                 ; save text pointer
+        LD DE, V_TRAMP
+        CALL ws_ptr             ; HL = &V_TRAMP
+        PUSH HL
+        EX DE, HL               ; DE = &V_TRAMP (copy destination)
+        LD HL, tramp_src
+        LD BC, tramp_len
+        LDIR                    ; copy the trampoline into the workspace
+        POP HL                  ; HL = &V_TRAMP
+        EX (SP), HL             ; HL = text pointer, stack: [&V_TRAMP]
+        RET                     ; enter the trampoline, HL = text pointer
+
+; The trampoline runs from workspace RAM: it remaps page 1 (this
+; cartridge) back to the main ROM with ENASLT, then jumps to the break
+; handler with the exact register/stack state the interpreter's own
+; break transfer creates at 0x0540 in the main ROM.
+tramp_src:
+        PUSH HL
+        LD A, (EXPTBL)          ; main ROM slot id
+        LD H, 0x40              ; page 1
+        CALL ENASLT
+        POP HL
+        XOR A                   ; Z set (BRKENT's entry guard)
+        LD SP, (SAVSP)
+        PUSH BC                 ; popped again at BRKENT+0x1A (0x6400)
+        JP BRKENT
+tramp_end:
+tramp_len EQU tramp_end - tramp_src
 
 ; dec16: HL = value, IX = dest -> append decimal (no leading zeros), IX advanced
 dec16:
@@ -5513,11 +5643,13 @@ render:
         RET
 
 ; draw_sheet: encode current payload (V_PLEN at O_PAYLOAD, version chosen)
-; and display it, waiting for a key.
+; and display it, waiting for a key (see wait_key for the return codes:
+; carry clear = advance, carry set + A=1/2 = abort).
 draw_sheet:
         CALL qr_encode
         CALL render
-        JP wait_key
+        CALL wait_key
+        RET
 
         IFDEF DEV
 ; ================= development test handlers =================
