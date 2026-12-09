@@ -362,7 +362,8 @@ do_qrcnv:
         CALL file_fill_sheet    ; reads current sheet into PAYLOAD, sets V_PLEN
         CALL draw_sheet
         JR NC, .qc_adv          ; normal key -> advance
-        ; abort requested (A=1: Break, A=2: quiet return, ON STOP trap)
+        ; abort requested (A=1: Break, A=2: quiet return + trap,
+        ;   A=3: quiet return, ESC)
         PUSH AF
         LD DE, V_FCB
         CALL ws_ptr
@@ -374,7 +375,7 @@ do_qrcnv:
         POP HL                  ; return text pointer
         DEC A
         JP Z, do_break          ; A=1 -> BASIC Break (never returns)
-        OR A                    ; A=2 -> claim and return normally
+        OR A                    ; A=2/3 -> claim and return normally
         RET
 .qc_adv:
         ; advance: SHEET++, FOFF += V_CAP - done inside next check
@@ -903,14 +904,15 @@ do_qrlist:
 .ql_draw:
         CALL draw_sheet
         JR NC, .ql_adv          ; normal key -> advance
-        ; abort requested (A=1: Break, A=2: quiet return, ON STOP trap)
+        ; abort requested (A=1: Break, A=2: quiet return + trap,
+        ;   A=3: quiet return, ESC)
         PUSH AF
         CALL screen_restore
         POP AF
         POP HL                  ; return text pointer
         DEC A
         JP Z, do_break          ; A=1 -> BASIC Break (never returns)
-        OR A                    ; A=2 -> claim and return normally
+        OR A                    ; A=2/3 -> claim and return normally
         RET
 .ql_adv:
         LD DE, V_SHEET
@@ -1033,14 +1035,15 @@ do_qrbsave:
         CALL bsave_fill_sheet
         CALL draw_sheet
         JR NC, .qb_adv          ; normal key -> advance
-        ; abort requested (A=1: Break, A=2: quiet return, ON STOP trap)
+        ; abort requested (A=1: Break, A=2: quiet return + trap,
+        ;   A=3: quiet return, ESC)
         PUSH AF
         CALL screen_restore
         POP AF
         POP HL                  ; return text pointer
         DEC A
         JP Z, do_break          ; A=1 -> BASIC Break (never returns)
-        OR A                    ; A=2 -> claim and return normally
+        OR A                    ; A=2/3 -> claim and return normally
         RET
 .qb_adv:
         LD DE, V_SHEET
@@ -4876,12 +4879,15 @@ screen_restore:
 
 ; wait_key: wait for a key while a sheet is displayed.
 ; Returns: carry clear, A=0 -> a normal key was pressed (advance)
-;          carry set,   A=1 -> abort with BASIC Break (ESC key, or
-;                              Ctrl+STOP with the ON STOP trap disabled)
+;          carry set,   A=1 -> abort with BASIC Break (Ctrl+STOP with
+;                              the ON STOP trap disabled)
 ;          carry set,   A=2 -> abort quietly: Ctrl+STOP with the ON STOP
 ;                              trap enabled; the trap has been marked and
 ;                              BASIC performs the GOSUB when the CALL
 ;                              statement returns (native behaviour)
+;          carry set,   A=3 -> abort quietly: ESC key; the display ends
+;                              and the CALL statement returns normally
+;                              (cleanup as on completion, no Break)
 wait_key:
         LD HL, (GETPNT)
         LD (PUTPNT), HL         ; flush keyboard buffer
@@ -4895,8 +4901,12 @@ wait_key:
         JR Z, .wk_loop          ; no key yet
         CALL CHGET
         CP 0x1B                 ; ESC?
-        JR Z, .wk_break
+        JR Z, .wk_esc
         XOR A                   ; normal key: A=0, carry clear
+        RET
+.wk_esc:
+        LD A, 3                 ; ESC: end the display, return normally
+        SCF
         RET
 .wk_break:
         LD A, 1
@@ -5644,7 +5654,7 @@ render:
 
 ; draw_sheet: encode current payload (V_PLEN at O_PAYLOAD, version chosen)
 ; and display it, waiting for a key (see wait_key for the return codes:
-; carry clear = advance, carry set + A=1/2 = abort).
+; carry clear = advance, carry set + A=1/2/3 = abort).
 draw_sheet:
         CALL qr_encode
         CALL render
