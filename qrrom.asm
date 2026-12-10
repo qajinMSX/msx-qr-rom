@@ -158,6 +158,10 @@ V_ID      EQU O_VARS+275 ; db (payload identifier: 'F' QRCNV, 'L' QRLIST binary,
                          ;     'A' QRLIST ASCII, 'B' QRBSAVE)
 V_HDR     EQU O_VARS+277 ; dw (sheet header size = 4 + V_NPLEN)
 V_TRAMP   EQU O_VARS+279 ; 24 bytes (break trampoline, copied to RAM)
+V_BDST    EQU O_VARS+303 ; dw (binary-walk store pointer)
+V_BSKIP   EQU O_VARS+305 ; dw (binary-walk bytes left to skip)
+V_BWANT   EQU O_VARS+307 ; dw (binary-walk bytes left to store)
+V_BTMP    EQU O_VARS+309 ; db (bemit byte holder)
 ; The filename (<= 255 bytes, no terminator) is stored in its own buffer at
 ; the end of the workspace: every sheet's header copies it, and it must
 ; survive draw_sheet (build_codewords overwrites O_DCW), so it cannot live
@@ -897,7 +901,7 @@ do_qrlist:
         CALL rd8
         CP 'A'
         JR Z, .ql_txt
-        CALL mem_fill_sheet
+        CALL bin_fill_sheet
         JR .ql_draw
 .ql_txt:
         CALL txt_fill_sheet
@@ -1563,42 +1567,354 @@ qrlist_span:
         CALL wr8
         RET
 
-; mem_fill_sheet: write the sheet header (sheet_setup), then copy the
-; current sheet's data bytes from memory (V_SRC + V_FOFF, CPU view) into
-; PAYLOAD + V_HDR. Used by QRLIST binary. (QRBSAVE has its own filler,
-; bsave_fill_sheet below, because its stream starts with a BSAVE header.)
-mem_fill_sheet:
+; bin_fill_sheet: QRLIST binary filler. Writes the sheet header
+; (sheet_setup), then regenerates the span bytes with bin_pass: it walks
+; the selected lines from V_SRC, skipping V_FOFF bytes and storing
+; V_CNT bytes at PAYLOAD + V_HDR. A token-aware walk (rather than a raw
+; LDIR) is required because after a program has been executed, its
+; line-number constants may be stored in the 0x0D pointer form;
+; bin_body converts them back to the 0x0E line-number form so the
+; output matches the SAVE image. The conversion preserves length, so
+; V_FSIZE and the sheet offsets need no adjustment. (QRBSAVE has its
+; own filler, bsave_fill_sheet below, because its stream starts with a
+; BSAVE header.)
+bin_fill_sheet:
         CALL sheet_setup
-        ; fetch: LDIR from (V_SRC + FOFF) to &PAYLOAD+HDR, count CNT
-        LD DE, V_CNT
-        CALL rd16
-        LD B, H
-        LD C, L                 ; BC = count
-        LD A, B
-        OR C
-        JR Z, .mf_nofetch
-        LD DE, V_SRC
-        CALL rd16
-        PUSH HL                 ; src base
-        LD DE, V_FOFF
-        CALL rd16               ; HL = offset (low word)
-        POP DE                  ; DE = src base
-        ADD HL, DE              ; HL = src
-        PUSH HL
         LD DE, O_PAYLOAD
         CALL ws_ptr
         PUSH HL                 ; &PAYLOAD
         LD DE, V_HDR
         CALL rd16               ; HL = HDR
         POP DE                  ; DE = &PAYLOAD
-        ADD HL, DE              ; HL = &PAYLOAD + HDR (dst)
-        EX DE, HL               ; DE = dst
-        POP HL                  ; HL = src
-        LDIR
-.mf_nofetch:
+        ADD HL, DE
+        LD DE, V_BDST
+        CALL wr16               ; BDST = &PAYLOAD + HDR
+        LD DE, V_FOFF
+        CALL rd16               ; FOFF low word (binary span < 64K)
+        LD DE, V_BSKIP
+        CALL wr16
+        LD DE, V_CNT
+        CALL rd16
+        LD DE, V_BWANT
+        CALL wr16
+        CALL bin_pass
         JP sheet_plen
 
-; bsave_fill_sheet: QRBSAVE filler. Like mem_fill_sheet, but the data
+; bin_pass: walk the span's lines from V_SRC. Each line's 4-byte header
+; (link + number) is copied verbatim; the body goes through bin_body.
+; If the span's last line is the program's final line, the 0000 end
+; marker is copied too (qrlist_span counted it into V_FSIZE then).
+bin_pass:
+        LD DE, V_SRC
+        CALL rd16
+        LD A, H
+        OR L
+        RET Z                   ; empty selection: nothing to walk
+        PUSH HL
+        POP IX                  ; IX = current line start
+.bp_line:
+        LD B, 4
+.bp_hdr:
+        LD A, (IX+0)
+        INC IX
+        CALL bemit
+        DJNZ .bp_hdr
+        PUSH IX
+        POP HL                  ; HL = body start
+        LD DE, V_DPTR
+        CALL wr16
+        XOR A
+        LD DE, V_DMODE
+        CALL wr8                ; mode = normal
+        CALL bin_body
+        ; was this the last selected line? (its link value == V_LASTL)
+        PUSH IX
+        POP HL
+        DEC HL
+        DEC HL
+        DEC HL
+        DEC HL                  ; HL = this line's start
+        LD A, (HL)
+        INC HL
+        LD H, (HL)
+        LD L, A                 ; HL = link value
+        PUSH HL
+        LD DE, V_LASTL
+        CALL rd16               ; HL = V_LASTL
+        POP DE                  ; DE = link value
+        OR A
+        SBC HL, DE
+        JR Z, .bp_last
+        EX DE, HL               ; HL = next line start
+        PUSH HL
+        POP IX
+        JR .bp_line
+.bp_last:
+        EX DE, HL               ; HL = address just past the last line
+        LD A, (HL)
+        INC HL
+        OR (HL)
+        RET NZ                  ; an unselected line follows: span ends
+        XOR A                   ; final line: copy the 0000 end marker
+        CALL bemit
+        XOR A
+        JP bemit
+
+; bemit: emit byte A into the binary walk's output stream. While
+; V_BSKIP > 0 the byte is dropped (skip--); while V_BWANT > 0 it is
+; stored at (V_BDST)++ (want--). Clobbers AF, DE, HL.
+bemit:
+        LD DE, V_BTMP
+        CALL wr8                ; V_BTMP = byte (wr8 preserves A)
+        LD DE, V_BSKIP
+        CALL rd16
+        LD A, H
+        OR L
+        JR Z, .be_want
+        DEC HL
+        LD DE, V_BSKIP
+        CALL wr16
+        RET
+.be_want:
+        LD DE, V_BWANT
+        CALL rd16
+        LD A, H
+        OR L
+        RET Z                   ; nothing more wanted
+        DEC HL
+        LD DE, V_BWANT
+        CALL wr16
+        LD DE, V_BDST
+        CALL rd16               ; HL = destination
+        PUSH HL
+        LD DE, V_BTMP
+        CALL rd8                ; A = byte
+        POP HL
+        LD (HL), A
+        INC HL
+        LD DE, V_BDST
+        CALL wr16
+        RET
+
+; bb_copy: copy A bytes starting at V_DPTR via bemit, advancing V_DPTR.
+; Clobbers AF, DE, HL.
+bb_copy:
+        LD DE, V_TMPI
+        CALL wr8                ; count (wr8 preserves A)
+.bc_loop:
+        LD DE, V_DPTR
+        CALL rd16
+        LD A, (HL)
+        CALL bemit
+        LD A, 1
+        CALL db_adv
+        LD DE, V_TMPI
+        CALL rd8
+        DEC A
+        LD DE, V_TMPI
+        CALL wr8
+        JR NZ, .bc_loop
+        RET
+
+; bin_body: copy one line body (V_DPTR -> body start) via bemit,
+; mirroring detok_body's token walk (same mode state machine) so that
+; 0x0D bytes inside strings, REM/DATA text and other constants'
+; payloads are never mistaken for pointer constants. A real 0x0D
+; pointer constant is converted to 0x0E + line number via resolve_ptr
+; (raw 3 bytes if unresolvable). Ends after copying the terminating
+; 0x00.
+bin_body:
+.bb_loop:
+        LD DE, V_DPTR
+        CALL rd16
+        LD A, (HL)
+        OR A
+        JP NZ, .bb_go
+        JP bemit                ; copy the terminator, then return
+.bb_go:
+        LD DE, V_DB
+        CALL wr8                ; V_DB = b
+        LD DE, V_DMODE
+        CALL rd8
+        CP 4
+        JP Z, .bb_raw           ; REM text
+        CP 1
+        JP Z, .bb_str           ; string literal
+        CP 3
+        JP Z, .bb_dstr          ; DATA string
+        CP 2
+        JP Z, .bb_data          ; DATA
+        ; ---- normal mode
+        LD DE, V_DB
+        CALL rd8
+        CP '"'
+        JP Z, .bbn_quote
+        CP ':'
+        JP Z, .bbn_colon
+        CP 0x8F
+        JP Z, .bbn_rem
+        CP 0x84
+        JP Z, .bbn_data
+        CP 0x0D
+        JP Z, .bbn_ptr
+        CP 0x0B
+        JP Z, .bbn_c3
+        CP 0x0C
+        JP Z, .bbn_c3
+        CP 0x0E
+        JP Z, .bbn_c3
+        CP 0x0F
+        JP Z, .bbn_c2
+        CP 0x1C
+        JP Z, .bbn_c3
+        CP 0x1D
+        JP Z, .bbn_c5
+        CP 0x1F
+        JP Z, .bbn_c9
+        CP 0xFF
+        JP Z, .bbn_c2
+.bbn_c1:
+        LD A, 1
+        JR .bbn_copy
+.bbn_c2:
+        LD A, 2
+        JR .bbn_copy
+.bbn_c3:
+        LD A, 3
+        JR .bbn_copy
+.bbn_c5:
+        LD A, 5
+        JR .bbn_copy
+.bbn_c9:
+        LD A, 9
+.bbn_copy:
+        CALL bb_copy
+        JP .bb_loop
+.bb_raw:
+        LD A, 1
+        CALL bb_copy
+        JP .bb_loop
+.bb_str:
+        LD A, 1
+        CALL bb_copy
+        LD DE, V_DB
+        CALL rd8
+        CP '"'
+        JP NZ, .bb_loop
+        XOR A
+        CALL db_setmode         ; -> normal
+        JP .bb_loop
+.bb_dstr:
+        LD A, 1
+        CALL bb_copy
+        LD DE, V_DB
+        CALL rd8
+        CP '"'
+        JP NZ, .bb_loop
+        LD A, 2
+        CALL db_setmode         ; -> data
+        JP .bb_loop
+.bb_data:
+        LD DE, V_DB
+        CALL rd8
+        CP '"'
+        JP Z, .bb_dataq
+        CP ':'
+        JP Z, .bb_datac
+        LD A, 1
+        CALL bb_copy
+        JP .bb_loop
+.bb_dataq:
+        LD A, 1
+        CALL bb_copy
+        LD A, 3
+        CALL db_setmode         ; -> data_string
+        JP .bb_loop
+.bb_datac:
+        LD A, 1
+        CALL bb_copy
+        XOR A
+        CALL db_setmode         ; -> normal
+        JP .bb_loop
+.bbn_quote:
+        LD A, 1
+        CALL bb_copy
+        LD A, 1
+        CALL db_setmode         ; -> string
+        JP .bb_loop
+.bbn_colon:
+        LD C, 1
+        CALL db_peek            ; A = next byte
+        CP 0xA1
+        JP Z, .bbn_else
+        CP 0x8F
+        JP NZ, .bbn_colon1
+        LD C, 2
+        CALL db_peek
+        CP 0xE6
+        JP NZ, .bbn_colon1
+        LD A, 3                 ; ':' REM ' sequence: copy verbatim
+        CALL bb_copy
+        LD A, 4
+        CALL db_setmode         ; -> rem
+        JP .bb_loop
+.bbn_else:
+        LD A, 2                 ; ':' + ELSE token: copy verbatim
+        CALL bb_copy
+        JP .bb_loop
+.bbn_colon1:
+        LD A, 1
+        CALL bb_copy
+        JP .bb_loop
+.bbn_rem:
+        LD A, 1
+        CALL bb_copy
+        LD A, 4
+        CALL db_setmode         ; -> rem
+        JP .bb_loop
+.bbn_data:
+        LD A, 1
+        CALL bb_copy
+        LD A, 2
+        CALL db_setmode         ; -> data
+        JP .bb_loop
+.bbn_ptr:
+        LD C, 1
+        CALL db_word            ; HL = pointer constant
+        PUSH HL                 ; save it for the fallback
+        CALL resolve_ptr        ; -> carry + HL = line number if resolved
+        JR NC, .bbn_ptr_fb
+        POP DE                  ; resolved: discard the saved pointer
+        PUSH HL                 ; save the line number
+        LD A, 0x0E
+        CALL bemit
+        POP HL
+        PUSH HL
+        LD A, L
+        CALL bemit
+        POP HL
+        LD A, H
+        CALL bemit
+        JR .bbn_ptr_done
+.bbn_ptr_fb:
+        ; unresolvable pointer: copy the three raw bytes unchanged
+        POP HL
+        PUSH HL
+        LD A, 0x0D
+        CALL bemit
+        POP HL
+        PUSH HL
+        LD A, L
+        CALL bemit
+        POP HL
+        LD A, H
+        CALL bemit
+.bbn_ptr_done:
+        LD A, 3
+        CALL db_adv
+        JP .bb_loop
+
+; bsave_fill_sheet: QRBSAVE filler. Like bin_fill_sheet, but the data
 ; stream is [7-byte BSAVE header][memory bytes]: stream offsets 0..6 are
 ; the header [0xFE][start LE][end LE][exec=start LE] and offsets >= 7 are
 ; the memory bytes from V_SRC on. The header is 7 bytes and V_CAP >= 12
@@ -1606,7 +1922,7 @@ mem_fill_sheet:
 ; sheets copy from V_SRC + V_FOFF - 7. V_FOFF's high word is 0 on every
 ; sheet here (stream length <= 65543, and a sheet boundary at or past
 ; 65536 would need a total beyond the 255-sheet limit), so - like
-; mem_fill_sheet - only its low word is used.
+; bin_fill_sheet - only its low word is used.
 bsave_fill_sheet:
         CALL sheet_setup
         ; fetch: count CNT
@@ -2385,6 +2701,8 @@ detok_body:
         JP Z, .dbn_oct
         CP 0x0C
         JP Z, .dbn_hex
+        CP 0x0D
+        JP Z, .dbn_ptr
         CP 0x0E
         JP Z, .dbn_line
         CP 0x0F
@@ -2570,6 +2888,36 @@ detok_body:
         LD A, 3
         CALL db_adv
         JP .db_loop
+.dbn_ptr:
+        ; 0x0D pointer constant (written by the interpreter when a line
+        ; reference was executed): resolve it back to the line number
+        ; so the text matches LIST. Unresolvable pointers fall back to
+        ; the three raw bytes.
+        LD C, 1
+        CALL db_word            ; HL = pointer constant
+        PUSH HL                 ; save it for the fallback
+        CALL resolve_ptr        ; -> carry + HL = line number if resolved
+        JR NC, .dbn_ptr_fb
+        POP DE                  ; resolved: discard the saved pointer
+        CALL tdec
+        LD A, 3
+        CALL db_adv
+        JP .db_loop
+.dbn_ptr_fb:
+        POP HL                  ; HL = pointer value
+        PUSH HL
+        LD A, 0x0D
+        CALL temit
+        POP HL
+        PUSH HL
+        LD A, L
+        CALL temit
+        POP HL
+        LD A, H
+        CALL temit
+        LD A, 3
+        CALL db_adv
+        JP .db_loop
 .dbn_byte:
         LD C, 1
         CALL db_peek            ; A = byte value
@@ -2636,6 +2984,51 @@ db_word:
         INC HL
         LD H, (HL)
         LD L, A
+        RET
+
+; resolve_ptr: HL = a 0x0D pointer constant (the interpreter stores
+; "target line start - 1"). Walks the program from TXTTAB following
+; the line links; if HL+1 is the start of a real line, returns with
+; carry set and HL = that line's number. Carry clear if the pointer
+; cannot be resolved (e.g. it dangles after an edit). Preserves IX.
+; Clobbers AF, DE, HL.
+resolve_ptr:
+        INC HL                  ; HL = candidate line start
+        PUSH HL                 ; save target
+        LD HL, (TXTTAB)
+.rp_loop:
+        LD A, (HL)
+        INC HL
+        OR (HL)                 ; Z iff the word here is 0 (end marker)
+        DEC HL
+        JR Z, .rp_fail
+        POP DE                  ; DE = target
+        PUSH DE
+        LD A, L
+        CP E
+        JR NZ, .rp_next
+        LD A, H
+        CP D
+        JR Z, .rp_found
+.rp_next:
+        LD E, (HL)
+        INC HL
+        LD D, (HL)              ; DE = link (nonzero: checked above)
+        EX DE, HL               ; HL = next line start
+        JR .rp_loop
+.rp_found:
+        POP DE                  ; discard the saved target
+        INC HL
+        INC HL                  ; HL -> line number field
+        LD A, (HL)
+        INC HL
+        LD H, (HL)
+        LD L, A                 ; HL = line number
+        SCF
+        RET
+.rp_fail:
+        POP DE
+        OR A                    ; carry clear (A is already 0)
         RET
 
 ; detok_pass: generate the LIST text for the selected range via temit.
