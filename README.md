@@ -10,9 +10,14 @@ BASICプログラム、任意のメモリ範囲を QRコードとして画面に
 
 ## 動作環境
 
-- MSX2 以降 (SCREEN 2 を使用)
+- MSX1 / MSX2 以降 (SCREEN 2 を使用)。Ctrl+STOP の検出とブレーク
+  処理には MSX 共通の仕組み (BIOS の BREAKX、キー割り込みラッチ
+  INTFLG、BASIC のトラップ機構) のみを使っており、BASIC の世代に
+  依存するアドレスは使用していません
 - CALL QRCNV には Disk BASIC 環境 (ディスクドライブ) が必要
 - 16KB ROMカートリッジ (4000h-7FFFh、通常のスロットに挿して使用)
+- ワークスペースとして空きメモリ 2560 バイトを使用します
+  (不足する場合は `Out of memory` エラーになります)
 
 ## 使い方
 
@@ -205,5 +210,11 @@ openMSX 上で実 MSX2J ROM (Disk BASIC 1.0) を使い、カートリッジと�
   Ctrl+STOP では `Break in <行番号>` が表示されてプログラムが
   停止すること、`ON STOP` トラップが有効な場合はトラップとして
   BASIC に渡ることを、プログラム経由・ダイレクトモードの両方で確認
+- MSX1 (BASIC 1.0、RAM 8KB) 環境: QRLIST のバイナリ/アスキーが
+  メモリ上のイメージ・LLIST 出力とバイト一致すること、QRBSAVE の
+  出力が BSAVE 形式とバイト一致すること、ESC 終了・Ctrl+STOP での
+  `Break in <行番号>` / `Break` 表示・`ON STOP` トラップが MSX2 と
+  同様に動作することを確認 (QRCNV は検証用ディスク ROM が RAM 8KB
+  配置で Disk BASIC を組み込まないため未確認)
 
 実機での動作確認は未実施です。
